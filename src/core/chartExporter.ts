@@ -1,4 +1,5 @@
 import type { Note } from '../store/useChartStore';
+import { BPMChange, normalizeBPMs, tickToSeconds } from './utils/timeUtils';
 
 export interface ChartMetadata {
   name: string;
@@ -12,6 +13,7 @@ export interface ChartMetadata {
   diff_drums: number;
   diff_vocals: number;
   diff_band: number;
+  offset?: number;
 }
 
 type Difficulty = 'easy' | 'medium' | 'hard' | 'expert';
@@ -24,18 +26,26 @@ function sanitizeIniValue(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
 
+function resolveBpmsList(bpmOrBpms: number | BPMChange[]): BPMChange[] {
+  if (Array.isArray(bpmOrBpms)) {
+    return normalizeBPMs(bpmOrBpms);
+  }
+  const safeBpm = Number.isFinite(bpmOrBpms) && bpmOrBpms > 0 ? bpmOrBpms : 120;
+  return [{ tick: 0, bpm: safeBpm }];
+}
+
 /**
  * Serializes chart notes, sync track, and vocal lyrics into Clone Hero `.chart` format.
  */
 export function exportToChartFile(
   notesList: Note[],
-  beatsPerMin: number,
+  bpmOrBpms: number | BPMChange[],
   activeMeta: ChartMetadata,
   activeDifficulty: Difficulty = 'expert',
   resolution: number = 192
 ): string {
-  const safeBpm = Number.isFinite(beatsPerMin) && beatsPerMin > 0 ? beatsPerMin : 120;
-  const chartBpmValue = Math.round(safeBpm * 1000);
+  const bpmsList = resolveBpmsList(bpmOrBpms);
+  const audioOffset = activeMeta.offset || 0;
 
   let output = `[Song]
 {
@@ -45,7 +55,7 @@ export function exportToChartFile(
   Album = "${sanitizeQuotedValue(activeMeta.album)}"
   Year = "${sanitizeQuotedValue(activeMeta.year)}"
   Genre = "${sanitizeQuotedValue(activeMeta.genre)}"
-  Offset = 0
+  Offset = ${audioOffset}
   Resolution = ${resolution}
   Player2 = bass
   Difficulty = 0
@@ -54,7 +64,11 @@ export function exportToChartFile(
   SyncTrack = 0
 }
 `;
-  output += `[SyncTrack]\n{\n  0 = TS 4\n  0 = B ${chartBpmValue}\n}\n`;
+  output += `[SyncTrack]\n{\n  0 = TS 4\n`;
+  bpmsList.forEach((b) => {
+    output += `  ${b.tick} = B ${Math.round(b.bpm * 1000)}\n`;
+  });
+  output += `}\n`;
 
   // 1. Serialize Vocals inside Events track as Clone Hero standard lyrics
   let vocalNotes = notesList.filter(
@@ -168,13 +182,13 @@ export function exportToChartFile(
  */
 export function generateSongIniContent(
   notesList: Note[],
-  beatsPerMin: number,
+  bpmOrBpms: number | BPMChange[],
   activeMeta: ChartMetadata,
   resolution: number = 192
 ): string {
-  const safeBpm = Number.isFinite(beatsPerMin) && beatsPerMin > 0 ? beatsPerMin : 120;
+  const bpmsList = resolveBpmsList(bpmOrBpms);
   const maxTick = notesList.length > 0 ? Math.max(...notesList.map((n) => n.tick)) : 1000;
-  const songLengthMs = Math.floor((maxTick / resolution) * (60 / safeBpm) * 1000);
+  const songLengthMs = Math.floor(tickToSeconds(maxTick, bpmsList, resolution) * 1000);
 
   return `[song]
 name = ${sanitizeIniValue(activeMeta.name)}

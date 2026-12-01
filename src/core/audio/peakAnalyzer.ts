@@ -1,4 +1,5 @@
 import type { AISuggestion, Note } from '../../store/useChartStore';
+import { BPMChange, normalizeBPMs, secondsToTick } from '../utils/timeUtils';
 
 /**
  * Detects rhythmic audio transients via RMS energy windows and maps them to
@@ -7,11 +8,16 @@ import type { AISuggestion, Note } from '../../store/useChartStore';
 export function analyzeChannelPeaks(
   channelData: Float32Array,
   sampleRate: number,
-  bpm: number,
+  bpmOrBpms: number | BPMChange[],
   ticksPerBeat: number,
   instrument: string = 'guitar'
 ): AISuggestion[] {
-  if (channelData.length === 0 || sampleRate <= 0 || bpm <= 0 || ticksPerBeat <= 0) {
+  const bpms = Array.isArray(bpmOrBpms)
+    ? normalizeBPMs(bpmOrBpms)
+    : [{ tick: 0, bpm: bpmOrBpms }];
+  const initialBpm = bpms[0]?.bpm ?? 0;
+
+  if (channelData.length === 0 || sampleRate <= 0 || initialBpm <= 0 || ticksPerBeat <= 0) {
     return [];
   }
 
@@ -36,8 +42,7 @@ export function analyzeChannelPeaks(
     // Dynamic onset thresholding
     if (energy > 0.09 && energy > previousEnergy * 1.45) {
       const timeSecs = i / sampleRate;
-      const beats = timeSecs * (bpm / 60);
-      const tick = Math.floor(beats * ticksPerBeat);
+      const tick = Math.floor(secondsToTick(timeSecs, bpms, ticksPerBeat));
       const snappedTick = Math.round(tick / snapTicks) * snapTicks;
 
       let lane = 0;

@@ -1,4 +1,5 @@
 import React, { useRef, useEffect, useState } from 'react';
+import Swal from 'sweetalert2';
 import { Note, useChartStore } from '../../../store/useChartStore';
 import { audioEngine } from '../../../core/audio/audioEngine';
 import type { WaveformEnvelope } from '../../../core/audio/waveform';
@@ -7,6 +8,7 @@ import {
   isNoteInsideStarPower,
   moveSelectedNotesSafely,
 } from '../../../core/chartHelpers';
+import { tickToSeconds, secondsToTick } from '../../../core/utils/timeUtils';
 
 export const ChartCanvas: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -23,7 +25,7 @@ export const ChartCanvas: React.FC = () => {
   // Connect Zustand Store states
   const {
     notes,
-    bpm,
+    bpms,
     isPlaying,
     currentTick,
     ticksPerBeat,
@@ -39,6 +41,7 @@ export const ChartCanvas: React.FC = () => {
     removeNote,
     setCurrentTick,
     setZoomX,
+    setZoomY,
     setSelectedTool,
     togglePlay,
     undo,
@@ -64,6 +67,7 @@ export const ChartCanvas: React.FC = () => {
 
   const [hoveredPhraseId, setHoveredPhraseId] = useState<string | null>(null);
   const [hoveredPhraseEdge, setHoveredPhraseEdge] = useState<'top' | 'bottom' | null>(null);
+  const [isHoveringBPM, setIsHoveringBPM] = useState(false);
   const [draggedPhraseId, setDraggedPhraseId] = useState<string | null>(null);
   const [draggedPhraseEdge, setDraggedPhraseEdge] = useState<'top' | 'bottom' | null>(null);
   const [isDraggingMinimap, setIsDraggingMinimap] = useState(false);
@@ -72,6 +76,11 @@ export const ChartCanvas: React.FC = () => {
 
   const [hoveredLane, setHoveredLane] = useState<number | null>(null);
   const [hoveredTick, setHoveredTick] = useState<number | null>(null);
+
+  const [isDraggingOffset, setIsDraggingOffset] = useState(false);
+  const [dragOffsetStartY, setDragOffsetStartY] = useState<number | null>(null);
+  const [dragOffsetStartValue, setDragOffsetStartValue] = useState<number>(0);
+  const [isHoveringOffsetHandle, setIsHoveringOffsetHandle] = useState(false);
 
   // Configuration Constants
   const LANE_COUNT = activeInstrument === 'drums' ? 5 : 5; // standard 5-fret/lane layout
@@ -195,6 +204,23 @@ export const ChartCanvas: React.FC = () => {
         }
       }
 
+      // Add BPM alternating background tint
+      bpms.forEach((bpmChange, idx) => {
+        const nextTick = idx < bpms.length - 1 ? bpms[idx+1].tick : Math.max(currentTick + 192000, bpmChange.tick + 192000);
+        const yStart = tickToY(bpmChange.tick, height);
+        const yEnd = tickToY(nextTick, height);
+        
+        const topY = Math.min(yStart, yEnd);
+        const bottomY = Math.max(yStart, yEnd);
+
+        if (bottomY >= 0 && topY <= height) {
+          if (idx % 2 === 1) {
+             ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
+             ctx.fillRect(startX, Math.max(0, topY), totalHighwayWidth, Math.min(height, bottomY) - Math.max(0, topY));
+          }
+        }
+      });
+
       // 4. Draw Beat & Measure Grid Lines (Dynamic frustum)
       const ticksPerInterval = ticksPerBeat / (quantization / 4);
       const startVisibleTick = Math.max(0, yToTick(height, height) - 100);
@@ -228,19 +254,37 @@ export const ChartCanvas: React.FC = () => {
         ctx.stroke();
       }
 
+      // 4b. Draw BPM Markers
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.8)'; // Green text
+      ctx.font = 'bold 10px Inter';
+      ctx.textAlign = 'left';
+      bpms.forEach(bpmChange => {
+        const y = tickToY(bpmChange.tick, height);
+        if (y < -20 || y > height + 20) return;
+
+        ctx.fillText(`${bpmChange.bpm} BPM`, startX + totalHighwayWidth + 10, y + 4);
+
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.6)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(startX, y);
+        ctx.lineTo(startX + totalHighwayWidth + 8, y);
+        ctx.stroke();
+      });
+
       // 5. Render real audio waveform envelope (or subtle center reference line when idle)
+      const audioOffset = useChartStore.getState().metadata.offset || 0;
       ctx.strokeStyle = waveformEnvelope ? 'rgba(59, 130, 246, 0.28)' : 'rgba(59, 130, 246, 0.08)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       if (waveformEnvelope) {
         const playheadY = height * 0.8;
-        const ticksPerSecond = ticksPerBeat * (bpm / 60);
         const maxAmplitude = totalHighwayWidth * 0.42;
 
         for (let y = 0; y < height; y += 4) {
           const rawTick = currentTick + (playheadY - y) / zoomY;
           if (rawTick < 0) continue;
-          const timeSecs = rawTick / ticksPerSecond;
+          const timeSecs = tickToSeconds(rawTick, bpms, ticksPerBeat) - audioOffset;
           const bin = Math.floor(timeSecs * waveformEnvelope.binsPerSecond);
           if (bin < 0 || bin >= waveformEnvelope.peaks.length) continue;
 
@@ -253,6 +297,33 @@ export const ChartCanvas: React.FC = () => {
         ctx.lineTo(width / 2, height);
       }
       ctx.stroke();
+
+      // 5b. Draw Audio Offset Handle (Zero-line marker)
+      const offsetTick = secondsToTick(audioOffset, bpms, ticksPerBeat);
+      const offsetY = tickToY(offsetTick, height);
+      if (offsetY >= 0 && offsetY <= height) {
+        ctx.strokeStyle = isHoveringOffsetHandle || isDraggingOffset ? '#10b981' : 'rgba(16, 185, 129, 0.4)';
+        ctx.lineWidth = isHoveringOffsetHandle || isDraggingOffset ? 3 : 2;
+        ctx.setLineDash([8, 4]);
+        ctx.beginPath();
+        ctx.moveTo(startX, offsetY);
+        ctx.lineTo(startX + totalHighwayWidth, offsetY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Handle Tab
+        const tabW = 200;
+        const tabH = 22;
+        ctx.fillStyle = isHoveringOffsetHandle || isDraggingOffset ? '#10b981' : 'rgba(16, 185, 129, 0.8)';
+        ctx.beginPath();
+        ctx.roundRect(startX + totalHighwayWidth / 2 - tabW / 2, offsetY - tabH / 2, tabW, tabH, 4);
+        ctx.fill();
+
+        ctx.fillStyle = '#09090b';
+        ctx.font = 'bold 10px Inter';
+        ctx.textAlign = 'center';
+        ctx.fillText(`↕ INICIO DEL AUDIO (OFFSET: ${audioOffset.toFixed(2)}s)`, startX + totalHighwayWidth / 2, offsetY + 3);
+      }
 
       // 6. Draw AI suggestions as semi-transparent neon circles
       aiSuggestions.forEach((sug) => {
@@ -297,15 +368,15 @@ export const ChartCanvas: React.FC = () => {
         if (Math.min(y, endY) > height + 50 || Math.max(y, endY) < -50) return;
 
         if (note.type === 'star_power') {
-          // pulsing gold/electric blue glow
+          // pulsing white glow
           const pulse = 0.12 + 0.05 * Math.sin(Date.now() / 250);
-          ctx.fillStyle = `rgba(234, 179, 8, ${pulse})`;
+          ctx.fillStyle = `rgba(255, 255, 255, ${pulse})`;
           ctx.fillRect(startX, endY, totalHighwayWidth, y - endY);
-          ctx.strokeStyle = '#eab308';
+          ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 1.5;
           ctx.strokeRect(startX, endY, totalHighwayWidth, y - endY);
           
-          ctx.fillStyle = '#eab308';
+          ctx.fillStyle = '#ffffff';
           ctx.font = 'bold 10px "JetBrains Mono", sans-serif';
           ctx.textAlign = 'left';
           ctx.fillText('⚡ STAR POWER ⚡', startX + 10, y - 8);
@@ -588,16 +659,16 @@ export const ChartCanvas: React.FC = () => {
       }
 
       // FPS tracking or Time signature legend
-      const currentTimeSec = currentTick / (ticksPerBeat * (bpm / 60));
+      const timeInSecs = tickToSeconds(currentTick, bpms, ticksPerBeat);
       ctx.fillStyle = 'rgba(244, 244, 245, 0.5)';
       ctx.font = '11px JetBrains Mono';
       ctx.textAlign = 'right';
-      ctx.fillText(`TIME: ${currentTimeSec.toFixed(2)}s | TICK: ${Math.floor(currentTick)}`, width - 100, height - 20);
+      ctx.fillText(`TIME: ${timeInSecs.toFixed(2)}s | TICK: ${Math.floor(currentTick)}`, width - 100, height - 20);
 
       // 10. Draw VS Code style high-tech minimap
       const duration = audioEngine.getDuration() || 180;
       const songEndTick = Math.max(
-        duration * (bpm / 60) * ticksPerBeat,
+        secondsToTick(duration, bpms, ticksPerBeat),
         notes.length > 0 ? Math.max(...notes.map(n => n.tick)) + 1920 : 19200
       );
 
@@ -638,8 +709,21 @@ export const ChartCanvas: React.FC = () => {
         // Check if note is inside star power dynamically
         const isNoteInStarPower = isNoteInsideStarPower(note, visibleNotes);
 
-        ctx.fillStyle = isNoteInStarPower ? '#eab308' : (note.type === 'star_power' ? '#eab308' : (note.type === 'solo' ? '#ef4444' : LANE_COLORS[note.lane]));
+        ctx.fillStyle = isNoteInStarPower ? '#ffffff' : (note.type === 'star_power' ? '#ffffff' : (note.type === 'solo' ? '#ef4444' : LANE_COLORS[note.lane]));
         ctx.fillRect(noteMinimapX, noteMinimapY - 1, 8, 2);
+      });
+
+      // Render BPM markers in minimap
+      bpms.forEach(bpmChange => {
+        const y = minimapY + minimapHeight - (bpmChange.tick / songEndTick) * minimapHeight;
+        if (y >= minimapY && y <= minimapY + minimapHeight) {
+          ctx.strokeStyle = 'rgba(16, 185, 129, 0.8)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(minimapX, y);
+          ctx.lineTo(minimapX + minimapWidth, y);
+          ctx.stroke();
+        }
       });
 
       // Draw Viewport Box (currently visible tick range)
@@ -687,7 +771,7 @@ export const ChartCanvas: React.FC = () => {
     return () => {
       cancelAnimationFrame(animationId);
     };
-  }, [notes, bpm, ticksPerBeat, waveformEnvelope, isPlaying, currentTick, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, snapToGrid, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isSelecting, isDraggingSelected]);
+  }, [notes, bpms, ticksPerBeat, waveformEnvelope, isPlaying, currentTick, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, snapToGrid, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isSelecting, isDraggingSelected, isHoveringOffsetHandle, isDraggingOffset, isHoveringBPM]);
 
   // Selection & Editor Key Shortcut Handlers
   useEffect(() => {
@@ -794,31 +878,53 @@ export const ChartCanvas: React.FC = () => {
     if (!isPlaying) return;
 
     const hasAudio = audioEngine.getDuration() > 0;
+    const currentState = useChartStore.getState();
+    const audioOffset = currentState.metadata.offset || 0;
 
     let lastTime = performance.now();
     const interval = setInterval(() => {
+      const now = performance.now();
+      const delta = now - lastTime;
+      lastTime = now;
+
+      const currentState = useChartStore.getState();
+      const currentTick = currentState.currentTick;
+      const bpms = currentState.bpms;
+      const ticksPerBeat = currentState.ticksPerBeat;
+      
+      const currentTimeOffline = tickToSeconds(currentTick, bpms, ticksPerBeat);
+      const nextTimeOffline = currentTimeOffline + (delta / 1000);
+      const nextTickOffline = secondsToTick(nextTimeOffline, bpms, ticksPerBeat);
+      const chartTimeOffline = nextTimeOffline;
+
       if (hasAudio) {
-        // High-precision sync with AudioEngine clock
-        const currentTime = audioEngine.getCurrentTime();
-        const calculatedTick = currentTime * ticksPerBeat * (bpm / 60);
-        setCurrentTick(calculatedTick);
+        if (chartTimeOffline < audioOffset) {
+          // We are in the silent offset period before audio starts
+          if (audioEngine.getIsPlaying()) {
+             audioEngine.pause(); // pause until we reach offset
+          }
+          setCurrentTick(nextTickOffline);
+        } else {
+          // Time to play audio!
+          if (!audioEngine.getIsPlaying()) {
+             // We just crossed the threshold, play audio
+             const targetAudioTime = chartTimeOffline - audioOffset;
+             audioEngine.seek(targetAudioTime);
+             audioEngine.play();
+          }
+          // High-precision sync with AudioEngine clock
+          const currentTime = audioEngine.getCurrentTime();
+          const calculatedTick = secondsToTick(currentTime + audioOffset, bpms, ticksPerBeat);
+          setCurrentTick(calculatedTick);
+        }
       } else {
         // Fallback to simulated offline clock
-        const now = performance.now();
-        const delta = now - lastTime;
-        lastTime = now;
-
-        const beatsPerSecond = bpm / 60;
-        const ticksPerSecond = beatsPerSecond * ticksPerBeat;
-        const ticksToAdvance = (ticksPerSecond * delta) / 1000;
-        const latestTick = useChartStore.getState().currentTick;
-
-        setCurrentTick(latestTick + ticksToAdvance);
+        setCurrentTick(nextTickOffline);
       }
     }, 16);
 
     return () => clearInterval(interval);
-  }, [isPlaying, bpm, ticksPerBeat, setCurrentTick]);
+  }, [isPlaying, bpms, ticksPerBeat, setCurrentTick]);
 
   const ensureDragHistoryCommitted = () => {
     if (pendingHistorySnapshotRef.current) {
@@ -836,6 +942,9 @@ export const ChartCanvas: React.FC = () => {
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    const totalHighwayWidth = LANE_COUNT * LANE_WIDTH;
+    const startX = (canvas.width - totalHighwayWidth) / 2;
+
     // 0a. Handle Selection box drag updates
     if (isSelecting && selectionBox) {
       setSelectionBox(box => box ? { ...box, endX: x, endY: y } : null);
@@ -845,8 +954,6 @@ export const ChartCanvas: React.FC = () => {
       const boxY = Math.min(selectionBox.startY, y);
       const boxH = Math.abs(selectionBox.startY - y);
 
-      const totalHighwayWidth = LANE_COUNT * LANE_WIDTH;
-      const startX = (canvas.width - totalHighwayWidth) / 2;
       const visible = notes.filter((n) => n.difficulty === activeDifficulty && n.instrument === activeInstrument);
 
       const newlySelected = new Set<string>();
@@ -880,11 +987,39 @@ export const ChartCanvas: React.FC = () => {
       return;
     }
 
+    // Offset visual dragging
+    if (isDraggingOffset && dragOffsetStartY !== null) {
+      const deltaY = e.clientY - rect.top - dragOffsetStartY;
+      const initialBpm = useChartStore.getState().bpms[0].bpm;
+      const pixelsPerSecond = zoomY * ticksPerBeat * (initialBpm / 60);
+      const deltaSeconds = deltaY / pixelsPerSecond;
+      
+      const newOffset = Math.max(0, dragOffsetStartValue - deltaSeconds);
+      
+      useChartStore.setState(state => ({
+         metadata: { ...state.metadata, offset: parseFloat(newOffset.toFixed(3)) }
+      }));
+      return;
+    }
+
+    // Check Offset Handle Hover
+    const audioOffset = useChartStore.getState().metadata.offset || 0;
+    const offsetTick = secondsToTick(audioOffset, useChartStore.getState().bpms, useChartStore.getState().ticksPerBeat);
+    const offsetY = tickToY(offsetTick, canvas.height);
+    
+    if (x >= startX && x <= startX + totalHighwayWidth && Math.abs(y - offsetY) < 15) {
+       setIsHoveringOffsetHandle(true);
+       canvas.style.cursor = 'ns-resize';
+    } else {
+       setIsHoveringOffsetHandle(false);
+       canvas.style.cursor = 'default';
+    }
+
     // 0. Handle Minimap dragging
     if (isDraggingMinimap && y !== null) {
       const duration = audioEngine.getDuration() || 180;
       const songEndTick = Math.max(
-        duration * (bpm / 60) * ticksPerBeat,
+        secondsToTick(duration, bpms, ticksPerBeat),
         notes.length > 0 ? Math.max(...notes.map(n => n.tick)) + 1920 : 19200
       );
       const minimapHeight = canvas.height - 60;
@@ -935,6 +1070,7 @@ export const ChartCanvas: React.FC = () => {
     if (tick !== null) {
       const visiblePhrases = notes.filter(n => 
         (n.type === 'star_power' || n.type === 'solo') &&
+        n.duration > 0 &&
         n.difficulty === activeDifficulty &&
         n.instrument === activeInstrument
       );
@@ -1014,6 +1150,18 @@ export const ChartCanvas: React.FC = () => {
         }
       }
     }
+
+    // 6. Detect Hover over BPM markers
+    let hoveringBPM = false;
+    const currentState = useChartStore.getState();
+    for (const bpmChange of currentState.bpms) {
+      const bpmY = tickToY(bpmChange.tick, canvas.height);
+      if (Math.abs(y - bpmY) < 15 && x >= startX && x <= startX + totalHighwayWidth + 40) {
+        hoveringBPM = true;
+        break;
+      }
+    }
+    setIsHoveringBPM(hoveringBPM);
   };
 
   const handleMouseLeave = () => {
@@ -1034,6 +1182,9 @@ export const ChartCanvas: React.FC = () => {
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    const totalHighwayWidth = LANE_COUNT * LANE_WIDTH;
+    const startX = (canvas.width - totalHighwayWidth) / 2;
+
     // A. Minimap Click & Drag Start (Highest Priority)
     const minimapX = canvas.width - 85;
     const minimapWidth = 70;
@@ -1042,12 +1193,33 @@ export const ChartCanvas: React.FC = () => {
       setIsDraggingMinimap(true);
       const duration = audioEngine.getDuration() || 180;
       const songEndTick = Math.max(
-        duration * (bpm / 60) * ticksPerBeat,
+        secondsToTick(duration, bpms, ticksPerBeat),
         notes.length > 0 ? Math.max(...notes.map(n => n.tick)) + 1920 : 19200
       );
       const pct = 1 - ((y - 20) / minimapHeight);
       const targetTick = Math.max(0, Math.min(songEndTick, pct * songEndTick));
       setCurrentTick(targetTick);
+      return;
+    }
+
+    // Offset visual dragging (Clicking on the Offset Handle)
+    const audioOffset = useChartStore.getState().metadata.offset || 0;
+    const offsetTick = secondsToTick(audioOffset, useChartStore.getState().bpms, useChartStore.getState().ticksPerBeat);
+    const offsetY = tickToY(offsetTick, canvas.height);
+
+    if (x >= startX && x <= startX + totalHighwayWidth && Math.abs(y - offsetY) < 15) {
+      setIsDraggingOffset(true);
+      setDragOffsetStartY(e.clientY - rect.top);
+      setDragOffsetStartValue(audioOffset);
+      return;
+    }
+
+    // Legacy: Alt + Click on canvas
+    const hasRealWaveform = Boolean(waveformEnvelope) || audioEngine.getWaveformData().length > 0;
+    if (e.altKey && hasRealWaveform) {
+      setIsDraggingOffset(true);
+      setDragOffsetStartY(e.clientY - rect.top);
+      setDragOffsetStartValue(useChartStore.getState().metadata.offset || 0);
       return;
     }
 
@@ -1195,6 +1367,12 @@ export const ChartCanvas: React.FC = () => {
     setIsDraggingMinimap(false);
     pendingHistorySnapshotRef.current = null;
 
+    if (isDraggingOffset) {
+      setIsDraggingOffset(false);
+      setDragOffsetStartY(null);
+      pushHistory();
+    }
+
     // Multi-Selection dragging / box selection cleanups
     setIsSelecting(false);
     setSelectionBox(null);
@@ -1206,7 +1384,7 @@ export const ChartCanvas: React.FC = () => {
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
-    if (e.shiftKey) {
+    if (e.altKey) {
       const delta = e.deltaY > 0 ? -0.1 : 0.1;
       setZoomX(zoomX + delta);
       return;
@@ -1214,19 +1392,56 @@ export const ChartCanvas: React.FC = () => {
     if (isPlaying) {
       togglePlay(); // Pause playback on manual scroll
     }
-    const ticksPerInterval = ticksPerBeat / (quantization / 4);
-    const scrollDirection = e.deltaY > 0 ? -1 : 1;
-    const nextTick = currentTick + (scrollDirection * ticksPerInterval);
-    setCurrentTick(Math.max(0, nextTick));
+
+    if (e.shiftKey) {
+      const zoomStep = e.deltaY > 0 ? -0.05 : 0.05;
+      setZoomY(zoomY + zoomStep);
+    } else {
+      const ticksPerInterval = ticksPerBeat / (quantization / 4);
+      const scrollDirection = e.deltaY > 0 ? -1 : 1;
+      const nextTick = currentTick + (scrollDirection * ticksPerInterval);
+      setCurrentTick(Math.max(0, nextTick));
+    }
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (activeInstrument !== 'vocals') return;
     const canvas = canvasRef.current;
     if (!canvas) return;
 
     const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+
+    const totalHighwayWidth = LANE_COUNT * LANE_WIDTH;
+    const startX = (canvas.width - totalHighwayWidth) / 2;
+    
+    // Check BPMs
+    const currentState = useChartStore.getState();
+    for (const bpmChange of currentState.bpms) {
+      const bpmY = tickToY(bpmChange.tick, canvas.height);
+      if (Math.abs(y - bpmY) < 15 && x >= startX && x <= startX + totalHighwayWidth + 40) {
+        Swal.fire({
+          title: 'Editar BPM',
+          input: 'number',
+          inputLabel: `BPM actual: ${bpmChange.bpm}`,
+          inputValue: bpmChange.bpm,
+          showCancelButton: true,
+          background: '#09090b',
+          color: '#f4f4f5',
+          confirmButtonColor: '#10b981',
+          inputValidator: (value) => {
+            if (!value || parseFloat(value) <= 0) return 'El BPM debe ser mayor a 0';
+          }
+        }).then(res => {
+          if (res.isConfirmed) {
+            currentState.addBPMChange(bpmChange.tick, parseFloat(res.value));
+          }
+        });
+        return;
+      }
+    }
+
+    if (activeInstrument !== 'vocals') return;
 
     // Find if double click was near any vocal lyric note
     const clickedNote = notes.find(n => 
@@ -1271,17 +1486,22 @@ export const ChartCanvas: React.FC = () => {
         onMouseUp={handleMouseUp}
         onWheel={handleWheel}
         onDoubleClick={handleDoubleClick}
+        onContextMenu={(e) => e.preventDefault()}
         className="block w-full h-full"
-        style={{ 
-          cursor: isDraggingSelected
-            ? 'grabbing'
-            : selectedTool === 'eraser'
-              ? 'pointer'
-              : (draggedPhraseId || hoveredPhraseId)
-                ? 'ns-resize'
-                : hoveredNoteId && selectedTool === 'select'
-                  ? 'grab'
-                  : 'crosshair'
+        style={{
+          cursor: isHoveringOffsetHandle || isDraggingOffset
+            ? 'ns-resize'
+            : isHoveringBPM
+              ? 'text'
+              : isDraggingSelected
+                ? 'grabbing'
+                : selectedTool === 'eraser'
+                  ? 'pointer'
+                  : (draggedPhraseId || hoveredPhraseId)
+                    ? 'ns-resize'
+                    : hoveredNoteId && selectedTool === 'select'
+                      ? 'grab'
+                      : 'crosshair'
         }}
       />
 

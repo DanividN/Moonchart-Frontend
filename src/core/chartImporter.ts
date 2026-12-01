@@ -1,9 +1,11 @@
 import type { ChartMetadata } from './chartExporter';
 import type { Note } from '../store/useChartStore';
+import { BPMChange, normalizeBPMs } from './utils/timeUtils';
 
 export interface ParsedChartData {
   notes: Note[];
   bpm: number;
+  bpms?: BPMChange[];
   ticksPerBeat: number;
   metadata: Partial<ChartMetadata>;
   lyricsText: string;
@@ -42,6 +44,7 @@ export function parseChartFile(content: string): ParsedChartData {
   const lines = content.split(/\r?\n/);
   let currentSection = '';
   let bpm = 120;
+  const bpms: BPMChange[] = [];
   let ticksPerBeat = 192;
   const metadata: Partial<ChartMetadata> = {};
   const notes: Note[] = [];
@@ -122,6 +125,13 @@ export function parseChartFile(content: string): ParsedChartData {
         case 'Genre':
           metadata.genre = value;
           break;
+        case 'Offset': {
+          const parsedOffset = parseFloat(value);
+          if (Number.isFinite(parsedOffset) && parsedOffset >= 0) {
+            metadata.offset = parsedOffset;
+          }
+          break;
+        }
         case 'Resolution': {
           const parsedRes = parseInt(value, 10);
           if (Number.isFinite(parsedRes) && parsedRes > 0) {
@@ -139,8 +149,17 @@ export function parseChartFile(content: string): ParsedChartData {
       const parts = rawValue.split(/\s+/);
       if (parts[0] === 'B' && parts[1]) {
         const milliBpm = parseInt(parts[1], 10);
-        if (Number.isFinite(milliBpm) && milliBpm > 0 && tick === 0) {
-          bpm = Math.round((milliBpm / 1000) * 10) / 10;
+        if (Number.isFinite(milliBpm) && milliBpm > 0) {
+          const roundedBpm = Math.round((milliBpm / 1000) * 10) / 10;
+          if (tick === 0) {
+            bpm = roundedBpm;
+          }
+          const existing = bpms.find((b) => b.tick === tick);
+          if (existing) {
+            existing.bpm = roundedBpm;
+          } else {
+            bpms.push({ tick, bpm: roundedBpm });
+          }
         }
       }
       continue;
@@ -245,9 +264,14 @@ export function parseChartFile(content: string): ParsedChartData {
 
   flushTrack();
 
+  const normalizedBpms = normalizeBPMs(
+    bpms.length > 0 ? bpms : [{ tick: 0, bpm }]
+  );
+
   return {
     notes,
-    bpm,
+    bpm: normalizedBpms[0].bpm,
+    bpms: normalizedBpms,
     ticksPerBeat,
     metadata,
     lyricsText: lyricWords.join(' '),

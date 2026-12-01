@@ -8,6 +8,7 @@ vi.mock('../../core/audio/audioEngine', () => ({
     seek: vi.fn(),
     getCurrentTime: vi.fn(() => 0),
     getDuration: vi.fn(() => 0),
+    getIsPlaying: vi.fn(() => false),
     setStemVolume: vi.fn(),
     setFile: vi.fn(),
   },

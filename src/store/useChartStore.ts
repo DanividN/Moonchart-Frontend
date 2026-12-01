@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { audioEngine } from '../core/audio/audioEngine';
 import type { ParsedChartData } from '../core/chartImporter';
+import type { ParseResult } from '../core/parser/chartParser';
+import { BPMChange, tickToSeconds, normalizeBPMs } from '../core/utils/timeUtils';
 
 export interface Note {
   id: string;
@@ -37,6 +39,7 @@ interface ChartState {
   // --- Core Song / Chart Data ---
   notes: Note[];
   bpm: number;
+  bpms: BPMChange[];
   ticksPerBeat: number; // Defaults to 192 ticks per beat
   songName: string;
   audioFile: File | null;
@@ -84,6 +87,7 @@ interface ChartState {
     diff_drums: number;
     diff_vocals: number;
     diff_band: number;
+    offset?: number;
   };
 
   // --- AI Co-pilot State ---
@@ -111,6 +115,9 @@ interface ChartState {
   setAudioFile: (file: File | null) => void;
   setActiveNoteType: (type: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'star_power' | 'solo') => void;
   setActiveSustainDuration: (dur: number) => void;
+  addBPMChange: (tick: number, bpm: number) => void;
+  removeBPMChange: (tick: number) => void;
+  updateBPMChange: (tick: number, bpm: number) => void;
   updateNoteDuration: (id: string, duration: number) => void;
   updateMetadata: (meta: Partial<ChartState['metadata']>) => void;
   setLyricsText: (text: string) => void;
@@ -127,7 +134,7 @@ interface ChartState {
   removeNote: (id: string) => void;
   clearNotes: () => void;
   loadNotes: (notes: Note[]) => void;
-  importChartData: (data: ParsedChartData) => void;
+  importChartData: (data: ParsedChartData | ParseResult) => void;
   
   // History Control
   undo: () => void;
@@ -141,11 +148,17 @@ interface ChartState {
   setWarnings: (warnings: ValidationWarning[]) => void;
   acceptAISuggestion: (id: string) => void;
   acceptAllSuggestions: () => void;
+  
+  // Project Save/Load
+  exportProject: () => string;
+  loadProject: (jsonStr: string) => boolean;
+  loadStemFile: (stem: string, file: File) => void;
 }
 
 export const useChartStore = create<ChartState>((set, get) => ({
   notes: [],
   bpm: 120,
+  bpms: [{ tick: 0, bpm: 120 }],
   ticksPerBeat: 192,
   songName: 'demo_song.wav',
   audioFile: null,
@@ -160,7 +173,8 @@ export const useChartStore = create<ChartState>((set, get) => ({
     diff_bass: 2,
     diff_drums: 4,
     diff_vocals: 1,
-    diff_band: 3
+    diff_band: 3,
+    offset: 0
   },
   
 
@@ -202,7 +216,13 @@ export const useChartStore = create<ChartState>((set, get) => ({
   setBpm: (val) => {
     if (!Number.isFinite(val)) return;
     const clamped = Math.max(20, Math.min(400, Math.round(val * 10) / 10));
-    set({ bpm: clamped });
+    set((state) => {
+      const nextBpms = normalizeBPMs([
+        { tick: 0, bpm: clamped },
+        ...state.bpms.filter((b) => b.tick !== 0),
+      ]);
+      return { bpm: clamped, bpms: nextBpms };
+    });
   },
   setQuantization: (val) => set({ quantization: val }),
   setSelectedTool: (tool) => set({ selectedTool: tool }),
@@ -229,6 +249,25 @@ export const useChartStore = create<ChartState>((set, get) => ({
     }
   },
   updateMetadata: (meta) => set((state) => ({ metadata: { ...state.metadata, ...meta } })),
+  addBPMChange: (tick, bpm) => set((state) => {
+    if (!Number.isFinite(bpm)) return state;
+    const clampedBpm = Math.max(20, Math.min(400, Math.round(bpm * 10) / 10));
+    const newBpms = state.bpms.filter(b => b.tick !== tick);
+    newBpms.push({ tick: Math.max(0, tick), bpm: clampedBpm });
+    const normalized = normalizeBPMs(newBpms);
+    return { bpms: normalized, bpm: normalized[0].bpm };
+  }),
+  removeBPMChange: (tick) => set((state) => {
+    if (tick === 0) return state; // No eliminar el BPM inicial
+    const nextBpms = state.bpms.filter(b => b.tick !== tick);
+    return { bpms: nextBpms, bpm: nextBpms[0]?.bpm ?? state.bpm };
+  }),
+  updateBPMChange: (tick, bpm) => set((state) => {
+    if (!Number.isFinite(bpm)) return state;
+    const clampedBpm = Math.max(20, Math.min(400, Math.round(bpm * 10) / 10));
+    const nextBpms = state.bpms.map(b => b.tick === tick ? { ...b, bpm: clampedBpm } : b);
+    return { bpms: nextBpms, bpm: nextBpms[0]?.bpm ?? state.bpm };
+  }),
   setActiveNoteType: (type) => set({ activeNoteType: type }),
   setActiveSustainDuration: (dur) => set({ activeSustainDuration: dur }),
   setCoverFile: (file) => set({ coverFile: file }),
@@ -247,8 +286,15 @@ export const useChartStore = create<ChartState>((set, get) => ({
   togglePlay: () => {
     const isPlaying = !get().isPlaying;
     set({ isPlaying });
+    const state = get();
+    const chartSeconds = tickToSeconds(state.currentTick, state.bpms, state.ticksPerBeat);
+    const audioOffset = state.metadata.offset || 0;
+    
     if (isPlaying) {
-      audioEngine.play();
+      if (chartSeconds >= audioOffset) {
+         audioEngine.seek(chartSeconds - audioOffset);
+         audioEngine.play();
+      }
     } else {
       audioEngine.pause();
     }
@@ -259,11 +305,21 @@ export const useChartStore = create<ChartState>((set, get) => ({
     set({ currentTick: nextTick });
     
     // Synchronize audio playhead
-    const { bpm, ticksPerBeat } = get();
-    const seconds = nextTick / (ticksPerBeat * (bpm / 60));
-    const currentAudioTime = audioEngine.getCurrentTime();
-    if (Math.abs(currentAudioTime - seconds) > 0.08) {
-      audioEngine.seek(seconds);
+    const { bpms, ticksPerBeat, metadata } = get();
+    const chartSeconds = tickToSeconds(nextTick, bpms, ticksPerBeat);
+    const audioOffset = metadata.offset || 0;
+    const targetAudioSeconds = chartSeconds - audioOffset;
+
+    if (targetAudioSeconds >= 0) {
+      const currentAudioTime = audioEngine.getCurrentTime();
+      if (Math.abs(currentAudioTime - targetAudioSeconds) > 0.08) {
+        audioEngine.seek(targetAudioSeconds);
+      }
+    } else {
+      // If we manually seeked backwards into the silent zone, make sure audio stops
+      if (audioEngine.getIsPlaying()) {
+        audioEngine.pause();
+      }
     }
   },
   
@@ -350,16 +406,34 @@ export const useChartStore = create<ChartState>((set, get) => ({
         (n) => n.instrument === state.activeInstrument && n.difficulty === state.activeDifficulty
       );
       const fallbackNote = !hasCurrentTrackNotes && data.notes.length > 0 ? data.notes[0] : null;
-      const safeBpm = Number.isFinite(data.bpm) && data.bpm > 0
-        ? Math.max(20, Math.min(400, Math.round(data.bpm * 10) / 10))
-        : state.bpm;
+      const incomingTicksPerBeat =
+        'ticksPerBeat' in data && data.ticksPerBeat > 0
+          ? data.ticksPerBeat
+          : ('resolution' in data && data.resolution > 0 ? data.resolution : state.ticksPerBeat);
+
+      const rawBpms = 'bpms' in data && Array.isArray(data.bpms) && data.bpms.length > 0
+        ? data.bpms
+        : [{ tick: 0, bpm: 'bpm' in data && Number.isFinite(data.bpm) && data.bpm > 0 ? data.bpm : state.bpm }];
+      const clampedBpms = normalizeBPMs(
+        rawBpms.map((b) => ({
+          tick: Math.max(0, b.tick),
+          bpm: Number.isFinite(b.bpm) && b.bpm > 0
+            ? Math.max(20, Math.min(400, Math.round(b.bpm * 10) / 10))
+            : state.bpm,
+        }))
+      );
+
+      const incomingLyrics = 'lyricsText' in data && typeof data.lyricsText === 'string'
+        ? data.lyricsText
+        : state.lyricsText;
 
       return {
         notes: data.notes,
-        bpm: safeBpm,
-        ticksPerBeat: data.ticksPerBeat > 0 ? data.ticksPerBeat : state.ticksPerBeat,
+        bpm: clampedBpms[0].bpm,
+        bpms: clampedBpms,
+        ticksPerBeat: incomingTicksPerBeat,
         metadata: { ...state.metadata, ...data.metadata },
-        lyricsText: data.lyricsText || state.lyricsText,
+        lyricsText: incomingLyrics,
         activeInstrument: fallbackNote ? fallbackNote.instrument : state.activeInstrument,
         activeDifficulty: fallbackNote ? fallbackNote.difficulty : state.activeDifficulty,
         currentTick: 0,
@@ -486,5 +560,71 @@ export const useChartStore = create<ChartState>((set, get) => ({
       notes: mergedNotes,
       aiSuggestions: [] // Clear recommendations
     });
+  },
+
+  // --- Project Save/Load ---
+  exportProject: () => {
+    const state = get();
+    // We explicitly extract what we want to save
+    const projectData = {
+      version: '1.1',
+      notes: state.notes,
+      bpms: state.bpms,
+      ticksPerBeat: state.ticksPerBeat,
+      songName: state.songName,
+      metadata: state.metadata,
+      quantization: state.quantization,
+      activeInstrument: state.activeInstrument,
+      activeDifficulty: state.activeDifficulty,
+      validationWarnings: state.validationWarnings,
+      aiSuggestions: state.aiSuggestions,
+      lyricsText: state.lyricsText
+    };
+    return JSON.stringify(projectData, null, 2);
+  },
+  
+  loadProject: (jsonStr: string) => {
+    try {
+      const parsed = JSON.parse(jsonStr);
+      if (!parsed.notes || !parsed.metadata) {
+        console.error("Invalid project file");
+        return false;
+      }
+      
+      const loadedBpms = normalizeBPMs(
+        Array.isArray(parsed.bpms) && parsed.bpms.length > 0
+          ? parsed.bpms
+          : [{ tick: 0, bpm: parsed.bpm || 120 }]
+      );
+
+      set({
+        notes: parsed.notes,
+        bpm: loadedBpms[0].bpm,
+        bpms: loadedBpms,
+        ticksPerBeat: parsed.ticksPerBeat || 192,
+        songName: parsed.songName || 'demo_song.wav',
+        metadata: parsed.metadata,
+        quantization: parsed.quantization || 16,
+        activeInstrument: parsed.activeInstrument || 'guitar',
+        activeDifficulty: parsed.activeDifficulty || 'expert',
+        validationWarnings: parsed.validationWarnings || [],
+        aiSuggestions: parsed.aiSuggestions || [],
+        lyricsText: parsed.lyricsText || '',
+        // Reset volatile state
+        historyPast: [],
+        historyFuture: [],
+        isPlaying: false,
+        currentTick: 0
+      });
+      return true;
+    } catch (err) {
+      console.error("Failed to parse project file", err);
+      return false;
+    }
+  },
+
+  loadStemFile: (stem: string, file: File) => {
+    audioEngine.setStemFile(stem, file);
+    set({ isStemsLoaded: true });
   }
 }));

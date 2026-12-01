@@ -5,11 +5,16 @@ import { ChartCanvas } from './features/editor/components/ChartCanvas';
 import { NoteTypePalette } from './features/editor/components/NoteTypePalette';
 import { KeyboardLegend } from './features/editor/components/KeyboardLegend';
 import { useChartStore } from './store/useChartStore';
-import { Disc, Music4, Cpu, Cloud, CloudOff, RefreshCw, Upload, Download, FileCode2 } from 'lucide-react';
+import {
+  Disc, Music4, Cpu, Cloud, CloudOff, RefreshCw, Upload, Download,
+  FileCode2, Save, FolderOpen, Menu, X
+} from 'lucide-react';
 import { MetadataModal } from './features/editor/components/MetadataModal';
 import { APIClient } from './core/api';
 import { exportToChartFile, generateSongIniContent } from './core/chartExporter';
 import { parseChartFile } from './core/chartImporter';
+import { exportToMidiFile } from './core/midi/midiExporter';
+import { getBPMAtTick } from './core/utils/timeUtils';
 import Swal from 'sweetalert2';
 
 const HEALTHCHECK_INTERVAL_MS = 15_000;
@@ -19,11 +24,13 @@ const App: React.FC = () => {
     notes, 
     activeInstrument, 
     activeDifficulty, 
-    bpm, 
+    bpm,
+    bpms,
+    currentTick,
     songName, 
     audioFile, 
-    metadata, 
-    processingJobId, 
+    metadata,
+    processingJobId,
     setAudioFile,
     setBpm,
     importChartData,
@@ -32,6 +39,7 @@ const App: React.FC = () => {
   } = useChartStore();
   
   const [isMetadataOpen, setIsMetadataOpen] = useState(false);
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [bpmDraft, setBpmDraft] = useState(String(bpm));
   const [apiHealth, setApiHealth] = useState<{
     state: 'checking' | 'connected' | 'offline';
@@ -44,6 +52,7 @@ const App: React.FC = () => {
 
   const currentChartNotes = notes.filter(n => n.instrument === activeInstrument && n.difficulty === activeDifficulty);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const projectInputRef = useRef<HTMLInputElement>(null);
   const chartInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -98,10 +107,75 @@ const App: React.FC = () => {
     }
   };
 
+  const handleProjectLoad = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const jsonStr = event.target?.result as string;
+        if (jsonStr) {
+          const success = useChartStore.getState().loadProject(jsonStr);
+          if (success) {
+            Swal.fire({
+              title: 'Proyecto Cargado',
+              text: 'Se ha restaurado el proyecto exitosamente.',
+              icon: 'success',
+              background: '#09090b',
+              color: '#f4f4f5',
+              confirmButtonColor: '#8b5cf6',
+              timer: 2000,
+              showConfirmButton: false
+            });
+          } else {
+            Swal.fire({
+              title: 'Error',
+              text: 'El archivo de proyecto es inválido o está corrupto.',
+              icon: 'error',
+              background: '#09090b',
+              color: '#f4f4f5',
+              confirmButtonColor: '#8b5cf6',
+            });
+          }
+        }
+      };
+      reader.readAsText(file);
+    }
+  };
+
+  const handleSaveProject = () => {
+    const jsonStr = useChartStore.getState().exportProject();
+    const blob = new Blob([jsonStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${metadata.name.replace(/\s+/g, '_')}_project.moonproject`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
   const handleChartImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+
+    if (notes.length > 0) {
+      const confirmation = await Swal.fire({
+        title: '¿Importar Chart?',
+        text: 'Esto reemplazará todas las notas y metadatos actuales del proyecto. ¿Estás seguro?',
+        icon: 'warning',
+        showCancelButton: true,
+        background: '#09090b',
+        color: '#f4f4f5',
+        confirmButtonColor: '#ef4444',
+        cancelButtonColor: '#3f3f46',
+        confirmButtonText: 'Sí, reemplazar',
+        cancelButtonText: 'Cancelar'
+      });
+      if (!confirmation.isConfirmed) return;
+    }
 
     try {
       const text = await file.text();
@@ -140,18 +214,23 @@ const App: React.FC = () => {
     }
   };
 
-  const handleExportChart = async (customMeta?: typeof metadata) => {
+  const handleExportChart = async (customMeta?: typeof metadata, exportFormat: 'chart' | 'mid' = 'chart') => {
     try {
       const activeMeta = customMeta || metadata;
       const JSZip = (await import('jszip')).default;
       const zip = new JSZip();
 
-      // 1. Generate notes.chart
-      const chartContent = exportToChartFile(notes, bpm, activeMeta, activeDifficulty);
-      zip.file("notes.chart", chartContent);
+      // 1. Generate notes file (chart or mid)
+      if (exportFormat === 'chart') {
+        const chartContent = exportToChartFile(notes, bpms, activeMeta, activeDifficulty);
+        zip.file("notes.chart", chartContent);
+      } else {
+        const midiContent = exportToMidiFile(notes, bpms, activeMeta);
+        zip.file("notes.mid", midiContent);
+      }
 
       // 2. Generate song.ini metadata file using customized fields
-      const songIniContent = generateSongIniContent(notes, bpm, activeMeta);
+      const songIniContent = generateSongIniContent(notes, bpms, activeMeta);
       zip.file("song.ini", songIniContent);
 
       // 2b. Package Album Cover Art (album.png) with client-side canvas resizing to 512x512
@@ -213,7 +292,7 @@ const App: React.FC = () => {
       let audioData: ArrayBuffer | null = null;
       let isOgg = false;
 
-      if (processingJobId && !processingJobId.startsWith('mock') && !processingJobId.startsWith('api-')) {
+      if (processingJobId && !processingJobId.startsWith('mock') && !processingJobId.startsWith('api-') && processingJobId !== 'local-dsp') {
         try {
           audioData = await APIClient.downloadStem(processingJobId, 'song');
           isOgg = true;
@@ -260,28 +339,28 @@ const App: React.FC = () => {
     <div className="flex flex-col h-screen w-screen bg-dark-bg font-sans overflow-hidden select-none">
       
       {/* Premium Header */}
-      <header className="h-12 bg-zinc-950 border-b border-dark-border px-4 flex items-center justify-between gap-4 z-10 shrink-0">
+      <header className="h-14 lg:h-12 bg-zinc-950 border-b border-dark-border px-2 lg:px-4 flex items-center justify-between gap-2 lg:gap-4 z-20 shrink-0 overflow-x-auto hide-scrollbar">
         <div className="flex items-center gap-2.5">
           <div className="h-7 w-7 rounded-lg bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center glow-blue text-white shadow-lg">
             <Disc size={15} className="animate-spin" style={{ animationDuration: '4s' }} />
           </div>
-          <div className="flex flex-col">
+          <div className="flex flex-col hidden sm:flex">
             <span className="text-xs font-black uppercase tracking-wider text-zinc-100">Mooncharts</span>
             <span className="text-[9px] font-medium text-dark-muted -mt-0.5">ESTILO MOONSCRAPER PRO CHART EDITOR</span>
           </div>
         </div>
 
         {/* Dynamic Project Status Pills */}
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted">
+        <div className="flex items-center gap-2 lg:gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted shrink-0">
             <Music4 size={11} className="text-blue-500" />
-            <span>Pista: <strong className="text-zinc-200">{songName}</strong></span>
+            <span>Pista: <strong className="text-zinc-200 truncate max-w-[80px] sm:max-w-[150px] inline-block align-bottom">{songName}</strong></span>
           </div>
           <label
             className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-900 border border-dark-border focus-within:border-blue-500 text-[10px] text-dark-muted transition-colors"
-            title="Editar tempo (20 - 400 BPM)"
+            title="Editar tempo base (20 - 400 BPM)"
           >
-            <span>BPM:</span>
+            <span>BPM Base:</span>
             <input
               type="number"
               min={20}
@@ -303,13 +382,62 @@ const App: React.FC = () => {
               className="w-12 bg-transparent text-zinc-100 font-bold font-mono text-[11px] text-center focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
             />
           </label>
-          <div className="flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted">
+          <div className="hidden md:flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted">
+            <span title="BPM en la posición actual">BPM Actual: <strong className="text-emerald-400">{getBPMAtTick(currentTick, bpms)}</strong></span>
+          </div>
+          <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted shrink-0">
             <span>Notas en Pista: <strong className="text-zinc-200">{currentChartNotes.length}</strong></span>
           </div>
         </div>
 
         {/* Load & Export Actions */}
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Project Load / Save */}
+          <input 
+            type="file" 
+            ref={projectInputRef} 
+            onChange={handleProjectLoad} 
+            accept=".moonproject,.json" 
+            className="hidden" 
+          />
+          <button
+            onClick={() => projectInputRef.current?.click()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            title="Cargar Proyecto Naitvo (.moonproject)"
+          >
+            <FolderOpen size={13} className="text-amber-400" />
+            <span className="hidden lg:inline">Cargar Proyecto</span>
+          </button>
+
+          <button
+            onClick={handleSaveProject}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            title="Guardar Proyecto para editarlo luego"
+          >
+            <Save size={13} className="text-indigo-400" />
+            <span className="hidden lg:inline">Guardar Proyecto</span>
+          </button>
+
+          <div className="w-px h-5 bg-dark-border mx-1"></div>
+
+          <input 
+            type="file" 
+            ref={chartInputRef} 
+            onChange={handleChartImport} 
+            accept=".chart" 
+            className="hidden" 
+          />
+          <button
+            onClick={() => chartInputRef.current?.click()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            title="Importar archivo notes.chart existente"
+          >
+            <FileCode2 size={13} className="text-purple-400" />
+            <span className="hidden lg:inline">Importar .chart</span>
+          </button>
+
+          <div className="w-px h-5 bg-dark-border mx-1"></div>
+
           <input 
             type="file" 
             ref={fileInputRef} 
@@ -317,29 +445,13 @@ const App: React.FC = () => {
             accept=".mp3,.wav" 
             className="hidden" 
           />
-          <input
-            type="file"
-            ref={chartInputRef}
-            onChange={handleChartImport}
-            accept=".chart"
-            className="hidden"
-          />
           <button
             onClick={() => fileInputRef.current?.click()}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
             title="Cargar archivo MP3 o WAV"
           >
             <Upload size={13} className="text-blue-400" />
-            <span>Cargar MP3/WAV</span>
-          </button>
-
-          <button
-            onClick={() => chartInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
-            title="Importar archivo notes.chart existente"
-          >
-            <FileCode2 size={13} className="text-purple-400" />
-            <span>Importar .chart</span>
+            <span className="hidden lg:inline">Cargar MP3/WAV</span>
           </button>
           
           <button
@@ -348,12 +460,23 @@ const App: React.FC = () => {
             title="Personalizar propiedades y exportar como carpeta Clone Hero"
           >
             <Download size={13} />
-            <span>Exportar Carpeta</span>
+            <span className="hidden lg:inline">Exportar Carpeta</span>
+          </button>
+
+          <div className="w-px h-5 bg-dark-border mx-1 lg:hidden"></div>
+
+          {/* Mobile Sidebar Toggle */}
+          <button
+            onClick={() => setIsMobileSidebarOpen(!isMobileSidebarOpen)}
+            className="lg:hidden flex items-center justify-center p-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white shadow-lg shadow-purple-600/20 transition-all active:scale-95 glow-purple"
+            title="Abrir Mezclador y AI"
+          >
+            {isMobileSidebarOpen ? <X size={16} /> : <Menu size={16} />}
           </button>
         </div>
 
         {/* API connection state */}
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex items-center gap-2 text-xs shrink-0">
           <button
             type="button"
             onClick={runHealthCheck}
@@ -368,21 +491,21 @@ const App: React.FC = () => {
           >
             {apiHealth.state === 'connected' ? (
               <>
-                <Cloud size={11} /> FastAPI Conectado
+                <Cloud size={11} /> <span className="hidden xl:inline">FastAPI Conectado</span>
               </>
             ) : apiHealth.state === 'checking' ? (
               <>
-                <RefreshCw size={11} className="animate-spin" /> Verificando FastAPI...
+                <RefreshCw size={11} className="animate-spin" /> <span className="hidden xl:inline">Verificando FastAPI...</span>
               </>
             ) : (
               <>
-                <CloudOff size={11} /> FastAPI Desconectado
+                <CloudOff size={11} /> <span className="hidden xl:inline">FastAPI Desconectado</span>
               </>
             )}
           </button>
 
           <div
-            className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md font-semibold text-[10px] border ${
+            className={`hidden md:flex items-center gap-1.5 px-2 py-0.5 rounded-md font-semibold text-[10px] border ${
               apiHealth.state === 'connected' && apiHealth.pipelineReady
                 ? 'text-purple-400 bg-purple-950/20 border-purple-900/40'
                 : 'text-zinc-400 bg-zinc-900/60 border-dark-border'
@@ -412,8 +535,24 @@ const App: React.FC = () => {
           </div>
         </div>
 
-        {/* Stems mixers & AI recommendation board */}
-        <Sidebar />
+        {/* Stems mixers & AI recommendation board (Responsive Off-canvas on Mobile) */}
+        <div 
+          className={`
+            absolute lg:relative right-0 top-0 h-full z-40 transition-transform duration-300 ease-in-out
+            ${isMobileSidebarOpen ? 'translate-x-0' : 'translate-x-full lg:translate-x-0'}
+            shadow-[-10px_0_30px_rgba(0,0,0,0.5)] lg:shadow-none
+          `}
+        >
+          <Sidebar />
+        </div>
+
+        {/* Mobile Backdrop for Sidebar */}
+        {isMobileSidebarOpen && (
+          <div 
+            className="absolute inset-0 bg-black/60 z-30 lg:hidden backdrop-blur-sm"
+            onClick={() => setIsMobileSidebarOpen(false)}
+          />
+        )}
       </div>
 
       {/* Modal interactivo de personalización de metadatos */}

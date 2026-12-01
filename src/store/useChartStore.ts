@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { audioEngine } from '../core/audio/audioEngine';
+import type { ParsedChartData } from '../core/chartImporter';
 
 export interface Note {
   id: string;
@@ -96,6 +97,7 @@ interface ChartState {
 
   // --- Actions ---
   togglePlay: () => void;
+  setBpm: (bpm: number) => void;
   setCurrentTick: (tick: number) => void;
   setZoomX: (val: number) => void;
   setZoomY: (val: number) => void;
@@ -125,14 +127,16 @@ interface ChartState {
   removeNote: (id: string) => void;
   clearNotes: () => void;
   loadNotes: (notes: Note[]) => void;
+  importChartData: (data: ParsedChartData) => void;
   
   // History Control
   undo: () => void;
   redo: () => void;
   pushHistory: () => void;
+  commitHistorySnapshot: (snapshot: Note[]) => void;
 
   // AI Pipeline Actions
-  setProcessingJob: (jobId: string, status: 'idle' | 'processing' | 'completed' | 'failed') => void;
+  setProcessingJob: (jobId: string | null, status: 'idle' | 'processing' | 'completed' | 'failed') => void;
   setSuggestions: (suggestions: AISuggestion[]) => void;
   setWarnings: (warnings: ValidationWarning[]) => void;
   acceptAISuggestion: (id: string) => void;
@@ -195,6 +199,11 @@ export const useChartStore = create<ChartState>((set, get) => ({
 
   setZoomX: (val) => set({ zoomX: Math.max(0.5, Math.min(2.5, val)) }),
   setZoomY: (val) => set({ zoomY: Math.max(0.2, Math.min(4.0, val)) }),
+  setBpm: (val) => {
+    if (!Number.isFinite(val)) return;
+    const clamped = Math.max(20, Math.min(400, Math.round(val * 10) / 10));
+    set({ bpm: clamped });
+  },
   setQuantization: (val) => set({ quantization: val }),
   setSelectedTool: (tool) => set({ selectedTool: tool }),
   setActiveInstrument: (inst) => set({ activeInstrument: inst }),
@@ -202,7 +211,12 @@ export const useChartStore = create<ChartState>((set, get) => ({
   setSnapToGrid: (snap) => set({ snapToGrid: snap }),
   setSongName: (name) => set({ songName: name }),
   setLyricsText: (text) => set({ lyricsText: text }),
-  updateNoteLyric: (id, lyric) => set((state) => ({ notes: state.notes.map(n => n.id === id ? { ...n, lyric } : n) })),
+  updateNoteLyric: (id, lyric) => {
+    const existing = get().notes.find(n => n.id === id);
+    if (!existing || existing.lyric === lyric) return;
+    get().pushHistory();
+    set((state) => ({ notes: state.notes.map(n => n.id === id ? { ...n, lyric } : n) }));
+  },
   setAudioFile: (file) => {
     const cleanName = file ? file.name.replace(/\.[^/.]+$/, "") : 'demo_song';
     set((state) => ({ 
@@ -259,25 +273,35 @@ export const useChartStore = create<ChartState>((set, get) => ({
     const key = `${stem}Volume` as const;
     const clamped = Math.max(0, Math.min(1, vol));
     audioEngine.setStemVolume(stem, clamped);
-    return { [key]: clamped } as any;
+    return { [key]: clamped } as Partial<ChartState>;
   }),
 
   // --- Note Operations with History tracking ---
   pushHistory: () => {
     const { notes, historyPast } = get();
-    // Deep clone the notes array
-    const cloned = JSON.parse(JSON.stringify(notes));
+    // Deep clone the notes array and cap history stack size
+    const cloned = JSON.parse(JSON.stringify(notes)) as Note[];
+    const MAX_HISTORY = 100;
     set({
-      historyPast: [...historyPast, cloned],
+      historyPast: [...historyPast, cloned].slice(-MAX_HISTORY),
       historyFuture: [] // Clear redo stack on new structural changes
     });
   },
 
+  commitHistorySnapshot: (snapshot) => {
+    const MAX_HISTORY = 100;
+    set((state) => ({
+      historyPast: [...state.historyPast, snapshot].slice(-MAX_HISTORY),
+      historyFuture: []
+    }));
+  },
+
   addNote: (noteData) => {
     get().pushHistory();
-    const noteType = get().activeInstrument === 'drums' && noteData.lane === 0 
-      ? 'kick_pedal' 
+    const defaultNoteType = get().activeInstrument === 'drums' && noteData.lane === 0
+      ? 'kick_pedal'
       : (get().activeInstrument === 'drums' ? 'strum' : get().activeNoteType);
+    const noteType = noteData.type ?? defaultNoteType;
 
     const newNote: Note = {
       ...noteData,
@@ -318,6 +342,32 @@ export const useChartStore = create<ChartState>((set, get) => ({
 
   loadNotes: (notes) => {
     set({ notes, historyPast: [], historyFuture: [] });
+  },
+
+  importChartData: (data) => {
+    set((state) => {
+      const hasCurrentTrackNotes = data.notes.some(
+        (n) => n.instrument === state.activeInstrument && n.difficulty === state.activeDifficulty
+      );
+      const fallbackNote = !hasCurrentTrackNotes && data.notes.length > 0 ? data.notes[0] : null;
+      const safeBpm = Number.isFinite(data.bpm) && data.bpm > 0
+        ? Math.max(20, Math.min(400, Math.round(data.bpm * 10) / 10))
+        : state.bpm;
+
+      return {
+        notes: data.notes,
+        bpm: safeBpm,
+        ticksPerBeat: data.ticksPerBeat > 0 ? data.ticksPerBeat : state.ticksPerBeat,
+        metadata: { ...state.metadata, ...data.metadata },
+        lyricsText: data.lyricsText || state.lyricsText,
+        activeInstrument: fallbackNote ? fallbackNote.instrument : state.activeInstrument,
+        activeDifficulty: fallbackNote ? fallbackNote.difficulty : state.activeDifficulty,
+        currentTick: 0,
+        aiSuggestions: [],
+        historyPast: [],
+        historyFuture: [],
+      };
+    });
   },
 
   // --- History Controls ---
@@ -375,7 +425,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
       duration: suggestion.duration || 0,
       type: suggestion.type || (get().activeInstrument === 'drums' && suggestion.lane === 0 ? 'kick_pedal' : get().activeNoteType),
       lyric: lyricText
-    } as any);
+    });
 
     // Remove from suggestions
     set({

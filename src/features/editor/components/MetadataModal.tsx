@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useChartStore } from '../../../store/useChartStore';
 import { X, Music, User, Disc, Calendar, Layers, Shield, Award, Image as ImageIcon, Video, Film } from 'lucide-react';
 
@@ -23,15 +23,24 @@ interface MetadataModalProps {
 export const MetadataModal: React.FC<MetadataModalProps> = ({ isOpen, onClose, onConfirmExport }) => {
   const { metadata, updateMetadata, coverFile, setCoverFile, videoFile, setVideoFile } = useChartStore();
 
-  const [coverPreview, setCoverPreview] = useState<string | null>(
-    coverFile ? URL.createObjectURL(coverFile) : null
-  );
+  const [coverPreview, setCoverPreview] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!coverFile) {
+      setCoverPreview(null);
+      return;
+    }
+    const url = URL.createObjectURL(coverFile);
+    setCoverPreview(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [coverFile]);
 
   const handleCoverChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
       setCoverFile(file);
-      setCoverPreview(URL.createObjectURL(file));
     }
   };
 
@@ -55,6 +64,21 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({ isOpen, onClose, o
   const [diffDrums, setDiffDrums] = useState(metadata.diff_drums);
   const [diffVocals, setDiffVocals] = useState(metadata.diff_vocals);
   const [diffBand, setDiffBand] = useState(metadata.diff_band);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setName(metadata.name);
+    setArtist(metadata.artist);
+    setAlbum(metadata.album);
+    setCharter(metadata.charter);
+    setYear(metadata.year);
+    setGenre(metadata.genre);
+    setDiffGuitar(metadata.diff_guitar);
+    setDiffBass(metadata.diff_bass);
+    setDiffDrums(metadata.diff_drums);
+    setDiffVocals(metadata.diff_vocals);
+    setDiffBand(metadata.diff_band);
+  }, [isOpen, metadata]);
 
   if (!isOpen) return null;
 

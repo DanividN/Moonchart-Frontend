@@ -2,7 +2,7 @@ import React from 'react';
 import { useChartStore } from '../../../store/useChartStore';
 import { 
   Play, Pause, Undo2, Redo2, Grid, ZoomIn, ZoomOut, 
-  MousePointer, Pencil, Eraser, Guitar, Music, Drum, HelpCircle 
+  MousePointer, Pencil, Eraser, Guitar, Music, Drum, HelpCircle, LucideIcon 
 } from 'lucide-react';
 
 export const Toolbar: React.FC = () => {
@@ -28,7 +28,7 @@ export const Toolbar: React.FC = () => {
   } = useChartStore();
 
   const difficulties: Array<'easy' | 'medium' | 'hard' | 'expert'> = ['easy', 'medium', 'hard', 'expert'];
-  const instruments: Array<{ id: 'guitar' | 'bass' | 'drums' | 'vocals', label: string, icon: any }> = [
+  const instruments: Array<{ id: 'guitar' | 'bass' | 'drums' | 'vocals', label: string, icon: LucideIcon }> = [
     { id: 'guitar', label: 'Guitarra', icon: Guitar },
     { id: 'bass', label: 'Bajo', icon: Music },
     { id: 'drums', label: 'Batería', icon: Drum },

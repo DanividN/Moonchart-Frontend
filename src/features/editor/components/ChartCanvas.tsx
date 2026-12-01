@@ -1,9 +1,24 @@
 import React, { useRef, useEffect, useState } from 'react';
-import { useChartStore } from '../../../store/useChartStore';
+import { Note, useChartStore } from '../../../store/useChartStore';
 import { audioEngine } from '../../../core/audio/audioEngine';
+import type { WaveformEnvelope } from '../../../core/audio/waveform';
+import {
+  findNoteAtCanvasPoint,
+  isNoteInsideStarPower,
+  moveSelectedNotesSafely,
+} from '../../../core/chartHelpers';
 
 export const ChartCanvas: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pendingHistorySnapshotRef = useRef<Note[] | null>(null);
+  const [waveformEnvelope, setWaveformEnvelope] = useState<WaveformEnvelope | null>(
+    () => audioEngine.getWaveformEnvelope()
+  );
+
+  useEffect(() => {
+    setWaveformEnvelope(audioEngine.getWaveformEnvelope());
+    return audioEngine.onWaveformReady(setWaveformEnvelope);
+  }, []);
   
   // Connect Zustand Store states
   const {
@@ -23,15 +38,19 @@ export const ChartCanvas: React.FC = () => {
     addNote,
     removeNote,
     setCurrentTick,
+    setZoomX,
+    setSelectedTool,
     togglePlay,
+    undo,
+    redo,
     updateNoteDuration,
     pushHistory,
+    commitHistorySnapshot,
     activeNoteType,
     updateNoteLyric,
   } = useChartStore();
 
   const [draggedNoteId, setDraggedNoteId] = useState<string | null>(null);
-  const [draggedMoveNoteId, setDraggedMoveNoteId] = useState<string | null>(null);
   const [hoveredNoteId, setHoveredNoteId] = useState<string | null>(null);
 
   // Multi-Selection State Variables
@@ -123,8 +142,12 @@ export const ChartCanvas: React.FC = () => {
     let animationId: number;
 
     const render = () => {
-      const width = canvas.width = canvas.parentElement?.clientWidth || 800;
-      const height = canvas.height = canvas.parentElement?.clientHeight || 600;
+      const targetWidth = canvas.parentElement?.clientWidth || 800;
+      const targetHeight = canvas.parentElement?.clientHeight || 600;
+      if (canvas.width !== targetWidth) canvas.width = targetWidth;
+      if (canvas.height !== targetHeight) canvas.height = targetHeight;
+      const width = canvas.width;
+      const height = canvas.height;
 
       // 1. Clear background
       ctx.fillStyle = '#09090b'; // zinc-950
@@ -205,20 +228,29 @@ export const ChartCanvas: React.FC = () => {
         ctx.stroke();
       }
 
-      // 5. Render Waveform mock visualization
-      // Waveform is projected in the background on the center of the board
-      ctx.fillStyle = 'rgba(59, 130, 246, 0.04)'; // Light blue glow
-      ctx.strokeStyle = 'rgba(59, 130, 246, 0.1)';
+      // 5. Render real audio waveform envelope (or subtle center reference line when idle)
+      ctx.strokeStyle = waveformEnvelope ? 'rgba(59, 130, 246, 0.28)' : 'rgba(59, 130, 246, 0.08)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      for (let y = 0; y < height; y += 4) {
-        const t = yToTick(y, height);
-        // Synthesized amplitude matching beat pulses
-        const beatProgress = (t % ticksPerBeat) / ticksPerBeat;
-        const amplitude = (Math.sin(beatProgress * Math.PI) * 40 + Math.random() * 8) * (zoomX * 0.8);
-        
-        ctx.moveTo(width / 2 - amplitude, y);
-        ctx.lineTo(width / 2 + amplitude, y);
+      if (waveformEnvelope) {
+        const playheadY = height * 0.8;
+        const ticksPerSecond = ticksPerBeat * (bpm / 60);
+        const maxAmplitude = totalHighwayWidth * 0.42;
+
+        for (let y = 0; y < height; y += 4) {
+          const rawTick = currentTick + (playheadY - y) / zoomY;
+          if (rawTick < 0) continue;
+          const timeSecs = rawTick / ticksPerSecond;
+          const bin = Math.floor(timeSecs * waveformEnvelope.binsPerSecond);
+          if (bin < 0 || bin >= waveformEnvelope.peaks.length) continue;
+
+          const amplitude = Math.max(1.5, waveformEnvelope.peaks[bin] * maxAmplitude);
+          ctx.moveTo(width / 2 - amplitude, y);
+          ctx.lineTo(width / 2 + amplitude, y);
+        }
+      } else {
+        ctx.moveTo(width / 2, 0);
+        ctx.lineTo(width / 2, height);
       }
       ctx.stroke();
 
@@ -439,10 +471,17 @@ export const ChartCanvas: React.FC = () => {
         }
 
         // B. Draw Sustain tail if duration > 0
+        const inStarPower = isNoteInsideStarPower(note, visibleNotes);
+        const noteColor =
+          note.type === 'star_power' || inStarPower
+            ? '#eab308'
+            : note.type === 'solo'
+              ? '#ef4444'
+              : LANE_COLORS[note.lane];
+
         if (note.duration > 0) {
-          const colorBase = note.type === 'star_power' ? '#eab308' : (note.type === 'solo' ? '#ef4444' : LANE_COLORS[note.lane]);
           const grad = ctx.createLinearGradient(x, y, x, endY);
-          grad.addColorStop(0, colorBase);
+          grad.addColorStop(0, noteColor);
           grad.addColorStop(1, 'rgba(24, 24, 27, 0.1)');
 
           ctx.strokeStyle = grad;
@@ -455,10 +494,9 @@ export const ChartCanvas: React.FC = () => {
         }
 
         // C. Draw Premium glossy note jewel
-        const noteColor = note.type === 'star_power' ? '#eab308' : (note.type === 'solo' ? '#ef4444' : LANE_COLORS[note.lane]);
         
         // Highlight active, hovered or selected notes
-        const isHoveredOrDragged = note.id === hoveredNoteId || note.id === draggedMoveNoteId;
+        const isHoveredOrDragged = note.id === hoveredNoteId;
         const isSelected = selectedNoteIds.has(note.id);
         if (isSelected || isHoveredOrDragged) {
           ctx.strokeStyle = isSelected ? '#3b82f6' : '#ffffff';
@@ -550,10 +588,11 @@ export const ChartCanvas: React.FC = () => {
       }
 
       // FPS tracking or Time signature legend
+      const currentTimeSec = currentTick / (ticksPerBeat * (bpm / 60));
       ctx.fillStyle = 'rgba(244, 244, 245, 0.5)';
       ctx.font = '11px JetBrains Mono';
       ctx.textAlign = 'right';
-      ctx.fillText(`TIME: ${(currentTick / ticksPerBeat / 2).toFixed(2)}s | TICK: ${currentTick}`, width - 100, height - 20);
+      ctx.fillText(`TIME: ${currentTimeSec.toFixed(2)}s | TICK: ${Math.floor(currentTick)}`, width - 100, height - 20);
 
       // 10. Draw VS Code style high-tech minimap
       const duration = audioEngine.getDuration() || 180;
@@ -597,12 +636,7 @@ export const ChartCanvas: React.FC = () => {
         const noteMinimapX = minimapX + 6 + (note.lane / 5) * (minimapWidth - 16);
 
         // Check if note is inside star power dynamically
-        const isNoteInStarPower = visibleNotes.some(phrase => 
-          phrase.type === 'star_power' &&
-          phrase.duration > 0 &&
-          note.tick >= phrase.tick &&
-          note.tick <= (phrase.tick + phrase.duration)
-        );
+        const isNoteInStarPower = isNoteInsideStarPower(note, visibleNotes);
 
         ctx.fillStyle = isNoteInStarPower ? '#eab308' : (note.type === 'star_power' ? '#eab308' : (note.type === 'solo' ? '#ef4444' : LANE_COLORS[note.lane]));
         ctx.fillRect(noteMinimapX, noteMinimapY - 1, 8, 2);
@@ -653,28 +687,70 @@ export const ChartCanvas: React.FC = () => {
     return () => {
       cancelAnimationFrame(animationId);
     };
-  }, [notes, isPlaying, currentTick, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, snapToGrid, aiSuggestions, hoveredNoteId, draggedMoveNoteId, selectedNoteIds, selectionBox, isSelecting, isDraggingSelected]);
+  }, [notes, bpm, ticksPerBeat, waveformEnvelope, isPlaying, currentTick, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, snapToGrid, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isSelecting, isDraggingSelected]);
 
-  // Selection Key Shortcut Handlers
+  // Selection & Editor Key Shortcut Handlers
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Avoid hotkeys if typing in a text input (like lyric editing)
       if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA') {
         return;
       }
-      
+
+      const keyLower = e.key.toLowerCase();
+
+      // Ctrl + Z / Ctrl + Y / Ctrl + Shift + Z: Undo / Redo
+      if ((e.ctrlKey || e.metaKey) && keyLower === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          redo();
+        } else {
+          undo();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && keyLower === 'y') {
+        e.preventDefault();
+        redo();
+        return;
+      }
+
       // Ctrl + A: Select all visible notes
-      if (e.ctrlKey && e.key.toLowerCase() === 'a') {
+      if ((e.ctrlKey || e.metaKey) && keyLower === 'a') {
         e.preventDefault();
         const visible = notes.filter(n => n.difficulty === activeDifficulty && n.instrument === activeInstrument);
         setSelectedNoteIds(new Set(visible.map(n => n.id)));
+        return;
       }
-      
+
+      // Space: Play / Pause
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        togglePlay();
+        return;
+      }
+
+      // Tool switching: Q (Select), W (Pencil), E (Eraser)
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (keyLower === 'q') {
+          setSelectedTool('select');
+          return;
+        }
+        if (keyLower === 'w') {
+          setSelectedTool('pencil');
+          return;
+        }
+        if (keyLower === 'e') {
+          setSelectedTool('eraser');
+          return;
+        }
+      }
+
       // Escape: Clear selection
       if (e.key === 'Escape') {
         setSelectedNoteIds(new Set());
       }
-      
+
       // Delete / Backspace: Remove all selected notes
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedNoteIds.size > 0) {
         pushHistory();
@@ -685,14 +761,25 @@ export const ChartCanvas: React.FC = () => {
         setSelectedNoteIds(new Set());
       }
 
-      // Space / '0': Place Open Note (Lane 7) at the hovered tick or current playhead tick
-      if (e.key === '0' || e.key === ' ') {
+      // '0': Place Open Note (Lane 7) at the hovered tick or current playhead tick
+      if (e.key === '0' && activeInstrument !== 'vocals') {
         e.preventDefault();
         const targetTick = hoveredTick !== null ? hoveredTick : currentTick;
-        pushHistory();
         addNote({
           tick: targetTick,
           lane: 7,
+          duration: 0,
+        });
+      }
+
+      // '1'-'5': Place note in lanes 0-4 at the hovered tick or current playhead tick
+      if (['1', '2', '3', '4', '5'].includes(e.key) && activeInstrument !== 'vocals') {
+        e.preventDefault();
+        const laneIndex = parseInt(e.key, 10) - 1;
+        const targetTick = hoveredTick !== null ? hoveredTick : currentTick;
+        addNote({
+          tick: targetTick,
+          lane: laneIndex,
           duration: 0,
         });
       }
@@ -700,7 +787,7 @@ export const ChartCanvas: React.FC = () => {
     
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [notes, activeDifficulty, activeInstrument, selectedNoteIds, hoveredTick, currentTick]);
+  }, [notes, activeDifficulty, activeInstrument, selectedNoteIds, hoveredTick, currentTick, addNote, pushHistory, undo, redo, togglePlay, setSelectedTool]);
 
   // Handle Playback Simulation & Audio Sync
   useEffect(() => {
@@ -724,13 +811,21 @@ export const ChartCanvas: React.FC = () => {
         const beatsPerSecond = bpm / 60;
         const ticksPerSecond = beatsPerSecond * ticksPerBeat;
         const ticksToAdvance = (ticksPerSecond * delta) / 1000;
+        const latestTick = useChartStore.getState().currentTick;
 
-        setCurrentTick(currentTick + ticksToAdvance);
+        setCurrentTick(latestTick + ticksToAdvance);
       }
     }, 16);
 
     return () => clearInterval(interval);
-  }, [isPlaying, currentTick, bpm, ticksPerBeat, setCurrentTick]);
+  }, [isPlaying, bpm, ticksPerBeat, setCurrentTick]);
+
+  const ensureDragHistoryCommitted = () => {
+    if (pendingHistorySnapshotRef.current) {
+      commitHistorySnapshot(pendingHistorySnapshotRef.current);
+      pendingHistorySnapshotRef.current = null;
+    }
+  };
 
   // Mouse Interactions
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -810,20 +905,26 @@ export const ChartCanvas: React.FC = () => {
       const tickDiff = tick - dragStartTick;
       const laneDiff = lane !== null ? (lane - dragStartLane) : 0;
 
-      useChartStore.setState((state) => {
-        const updatedNotes = state.notes.map(n => {
-          if (selectedNoteIds.has(n.id)) {
-            const orig = originalPositions.get(n.id);
-            if (orig) {
-              const newTick = Math.max(0, orig.tick + tickDiff);
-              const newLane = activeInstrument === 'vocals' ? 0 : (orig.lane === 7 ? 7 : Math.min(LANE_COUNT - 1, Math.max(0, orig.lane + laneDiff)));
-              return { ...n, tick: newTick, lane: newLane };
-            }
-          }
-          return n;
-        });
-        return { notes: updatedNotes };
-      });
+      if (tickDiff === 0 && laneDiff === 0) {
+        return;
+      }
+
+      const currentNotes = useChartStore.getState().notes;
+      const movedNotes = moveSelectedNotesSafely(
+        currentNotes,
+        selectedNoteIds,
+        originalPositions,
+        tickDiff,
+        laneDiff,
+        activeInstrument,
+        activeDifficulty,
+        LANE_COUNT
+      );
+
+      if (movedNotes) {
+        ensureDragHistoryCommitted();
+        useChartStore.setState({ notes: movedNotes });
+      }
       return;
     }
 
@@ -857,58 +958,24 @@ export const ChartCanvas: React.FC = () => {
     setHoveredPhraseId(foundHoveredPhrase);
     setHoveredPhraseEdge(foundHoveredEdge);
 
-    // 2. Detect Hover over standard Note Jewels for dragging
-    const totalHighwayWidth = LANE_COUNT * LANE_WIDTH;
-    const startX = (canvas.width - totalHighwayWidth) / 2;
+    // 2. Detect Hover over Note Jewels
     const visibleNotes = notes.filter((n) => n.difficulty === activeDifficulty && n.instrument === activeInstrument);
-    
-    const foundHoveredNote = visibleNotes.find((note) => {
-      const noteY = tickToY(note.tick, canvas.height);
-      if (note.lane === 7) {
-        const withinHighwayX = x >= startX && x <= startX + totalHighwayWidth;
-        const withinY = Math.abs(y - noteY) < 12;
-        return withinHighwayX && withinY;
-      }
-      const noteX = note.instrument === 'vocals'
-        ? (startX + totalHighwayWidth / 2)
-        : (getCanvasX(note.lane, canvas.width) + LANE_WIDTH / 2);
-      
-      const dist = Math.hypot(x - noteX, y - noteY);
-      return dist < 18;
+    const foundHoveredNote = findNoteAtCanvasPoint({
+      x,
+      y,
+      visibleNotes,
+      canvasWidth: canvas.width,
+      canvasHeight: canvas.height,
+      laneCount: LANE_COUNT,
+      laneWidth: LANE_WIDTH,
+      tickToY,
+      getCanvasX,
+      tolerancePx: 18,
     });
 
     setHoveredNoteId(foundHoveredNote ? foundHoveredNote.id : null);
 
-    // 3. Handle dragging/moving notes themselves on the grid
-    if (draggedMoveNoteId && tick !== null) {
-      const targetLane = activeInstrument === 'vocals' ? 0 : (lane !== null ? lane : 0);
-      
-      useChartStore.setState((state) => {
-        const note = state.notes.find(n => n.id === draggedMoveNoteId);
-        if (!note) return {};
-
-        // Prevent placing duplicate notes on the exact same tick and lane
-        const hasDuplicate = state.notes.some(n => 
-          n.id !== draggedMoveNoteId &&
-          n.tick === tick &&
-          n.lane === targetLane &&
-          n.difficulty === activeDifficulty &&
-          n.instrument === activeInstrument
-        );
-
-        if (hasDuplicate) return {};
-
-        return {
-          notes: state.notes.map(n => 
-            n.id === draggedMoveNoteId 
-              ? { ...n, tick, lane: n.lane === 7 ? 7 : targetLane } 
-              : n
-          )
-        };
-      });
-    }
-
-    // 4. Handle Phrase edge dragging with real-time note transformation
+    // 3. Handle Phrase edge dragging (non-destructive: underlying note types are preserved)
     if (draggedPhraseId && draggedPhraseEdge && tick !== null) {
       const phrase = notes.find(n => n.id === draggedPhraseId);
       if (phrase) {
@@ -916,52 +983,23 @@ export const ChartCanvas: React.FC = () => {
         let nextDuration = phrase.duration;
 
         if (draggedPhraseEdge === 'top') {
-          // Dragging top edge
           nextDuration = Math.max(48, tick - phrase.tick);
         } else {
-          // Dragging bottom edge (keeps top edge fixed)
           const oldTopTick = phrase.tick + phrase.duration;
           nextTick = Math.max(0, Math.min(oldTopTick - 48, tick));
           nextDuration = oldTopTick - nextTick;
         }
 
-        // Update phrase tick and duration in store
-        useChartStore.setState((state) => {
-          const updatedNotes = state.notes.map(n => {
-            if (n.id === draggedPhraseId) {
-              return { ...n, tick: nextTick, duration: nextDuration };
-            }
-            return n;
-          });
-
-          // Automatically transform notes within the Star Power box to star_power type!
-          if (phrase.type === 'star_power') {
-            return {
-              notes: updatedNotes.map(n => {
-                if (n.instrument === activeInstrument && n.difficulty === activeDifficulty && n.id !== draggedPhraseId) {
-                  const isInside = n.tick >= nextTick && n.tick <= (nextTick + nextDuration);
-                  if (isInside && n.type !== 'star_power' && n.type !== 'kick_pedal' && n.type !== 'solo') {
-                    return { ...n, type: 'star_power' };
-                  } else if (!isInside && n.type === 'star_power') {
-                    // Check if it's inside any OTHER star power phrase
-                    const insideOther = updatedNotes.some(other => 
-                      other.type === 'star_power' && 
-                      other.id !== draggedPhraseId && 
-                      n.tick >= other.tick && 
-                      n.tick <= (other.tick + other.duration)
-                    );
-                    if (!insideOther) {
-                      return { ...n, type: 'strum' }; // Revert to standard strum note
-                    }
-                  }
-                }
-                return n;
-              })
-            };
-          }
-
-          return { notes: updatedNotes };
-        });
+        if (nextTick !== phrase.tick || nextDuration !== phrase.duration) {
+          ensureDragHistoryCommitted();
+          useChartStore.setState((state) => ({
+            notes: state.notes.map(n =>
+              n.id === draggedPhraseId
+                ? { ...n, tick: nextTick, duration: nextDuration }
+                : n
+            )
+          }));
+        }
       }
     }
 
@@ -970,7 +1008,10 @@ export const ChartCanvas: React.FC = () => {
       const draggedNote = notes.find(n => n.id === draggedNoteId);
       if (draggedNote) {
         const duration = Math.max(0, tick - draggedNote.tick);
-        updateNoteDuration(draggedNoteId, duration);
+        if (duration !== draggedNote.duration) {
+          ensureDragHistoryCommitted();
+          updateNoteDuration(draggedNoteId, duration);
+        }
       }
     }
   };
@@ -981,8 +1022,8 @@ export const ChartCanvas: React.FC = () => {
     setDraggedNoteId(null);
     setDraggedPhraseId(null);
     setDraggedPhraseEdge(null);
-    setDraggedMoveNoteId(null);
     setHoveredNoteId(null);
+    pendingHistorySnapshotRef.current = null;
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1010,61 +1051,54 @@ export const ChartCanvas: React.FC = () => {
       return;
     }
 
-    // B. Click on Note Jewel: Drag/move single or multiple selected notes! (Works anywhere on screen)
-    const totalHighwayWidth = LANE_COUNT * LANE_WIDTH;
-    const startX = (canvas.width - totalHighwayWidth) / 2;
     const visibleNotes = notes.filter((n) => n.difficulty === activeDifficulty && n.instrument === activeInstrument);
-    
-    const clickedNoteJewel = visibleNotes.find((note) => {
-      const noteY = tickToY(note.tick, canvas.height);
-      if (note.lane === 7) {
-        const withinHighwayX = x >= startX && x <= startX + totalHighwayWidth;
-        const withinY = Math.abs(y - noteY) < 14;
-        return withinHighwayX && withinY;
-      }
-      const noteX = note.instrument === 'vocals'
-        ? (startX + totalHighwayWidth / 2)
-        : (getCanvasX(note.lane, canvas.width) + LANE_WIDTH / 2);
-      
-      const dist = Math.hypot(x - noteX, y - noteY);
-      return dist < 22; // 22px grab tolerance
+    const clickedNoteJewel = findNoteAtCanvasPoint({
+      x,
+      y,
+      visibleNotes,
+      canvasWidth: canvas.width,
+      canvasHeight: canvas.height,
+      laneCount: LANE_COUNT,
+      laneWidth: LANE_WIDTH,
+      tickToY,
+      getCanvasX,
+      tolerancePx: 22,
     });
 
-    if (clickedNoteJewel) {
-      pushHistory();
-      
-      const isCurrentlySelected = selectedNoteIds.has(clickedNoteJewel.id);
-      
-      let nextSelection = new Set(selectedNoteIds);
-      if (!isCurrentlySelected) {
-        if (!e.shiftKey) {
-          nextSelection = new Set();
+    // B. Selection Mode: Select/Move Notes or Draw Selection Box
+    if (selectedTool === 'select') {
+      if (clickedNoteJewel) {
+        const isCurrentlySelected = selectedNoteIds.has(clickedNoteJewel.id);
+
+        let nextSelection = new Set(selectedNoteIds);
+        if (!isCurrentlySelected) {
+          if (!e.shiftKey) {
+            nextSelection = new Set();
+          }
+          nextSelection.add(clickedNoteJewel.id);
+          setSelectedNoteIds(nextSelection);
+        } else if (e.shiftKey) {
+          nextSelection.delete(clickedNoteJewel.id);
+          setSelectedNoteIds(nextSelection);
+          return;
         }
-        nextSelection.add(clickedNoteJewel.id);
-        setSelectedNoteIds(nextSelection);
-      } else if (e.shiftKey) {
-        nextSelection.delete(clickedNoteJewel.id);
-        setSelectedNoteIds(nextSelection);
+
+        // Snapshot notes lazily; only commit to undo history if drag actually moves notes
+        pendingHistorySnapshotRef.current = JSON.parse(JSON.stringify(notes)) as Note[];
+        setIsDraggingSelected(true);
+        setDragStartTick(clickedNoteJewel.tick);
+        setDragStartLane(clickedNoteJewel.lane);
+
+        const positions = new Map<string, { tick: number; lane: number }>();
+        notes.forEach(n => {
+          if (nextSelection.has(n.id)) {
+            positions.set(n.id, { tick: n.tick, lane: n.lane });
+          }
+        });
+        setOriginalPositions(positions);
         return;
       }
 
-      // Start multi-selection drag
-      setIsDraggingSelected(true);
-      setDragStartTick(clickedNoteJewel.tick);
-      setDragStartLane(clickedNoteJewel.lane);
-      
-      const positions = new Map<string, { tick: number; lane: number }>();
-      notes.forEach(n => {
-        if (nextSelection.has(n.id)) {
-          positions.set(n.id, { tick: n.tick, lane: n.lane });
-        }
-      });
-      setOriginalPositions(positions);
-      return;
-    }
-
-    // C. Empty Space Click in Selection Mode: Draw Drag Selection Box (Works anywhere including black area!)
-    if (selectedTool === 'select') {
       if (!e.shiftKey) {
         setSelectedNoteIds(new Set());
       }
@@ -1073,116 +1107,84 @@ export const ChartCanvas: React.FC = () => {
       return;
     }
 
-    // Default Pencil & Eraser Behaviors (Pencil places notes, Eraser deletes notes)
+    // Clear selection when switching to Pencil / Eraser action
     if (!e.shiftKey) {
-      setSelectedNoteIds(new Set()); // Deselect on action
+      setSelectedNoteIds(new Set());
     }
 
-    // D. Pencil and Eraser actions require the click to be inside a valid lane on the track
+    // C. Eraser Mode: Delete clicked jewel, phrase edge, or tick/lane note immediately
+    if (selectedTool === 'eraser') {
+      if (clickedNoteJewel) {
+        removeNote(clickedNoteJewel.id);
+        return;
+      }
+      if (hoveredPhraseId) {
+        removeNote(hoveredPhraseId);
+        return;
+      }
+      if (hoveredLane === null || hoveredTick === null) return;
+
+      const noteToDelete = visibleNotes.find(
+        (n) =>
+          (activeInstrument === 'vocals' || n.lane === 7 || n.lane === hoveredLane) &&
+          Math.abs(n.tick - hoveredTick) < ticksPerBeat / 8
+      );
+      if (noteToDelete) {
+        removeNote(noteToDelete.id);
+      }
+      return;
+    }
+
+    // D. Pencil Mode requires click inside a valid lane on the track
     if (hoveredLane === null || hoveredTick === null) return;
 
-    // First Priority inside track: If hovering a phrase edge, begin resizing
+    // First priority inside track: resize phrase if hovering a phrase edge
     if (hoveredPhraseId && hoveredPhraseEdge) {
-      pushHistory();
+      pendingHistorySnapshotRef.current = JSON.parse(JSON.stringify(notes)) as Note[];
       setDraggedPhraseId(hoveredPhraseId);
       setDraggedPhraseEdge(hoveredPhraseEdge);
       return;
     }
 
-    if (selectedTool === 'pencil') {
-      // Check if they clicked on/near an existing note's sustain body to drag its sustain length! (Includes Open Notes)
-      const clickedNote = notes.find(
+    // Drag-to-sustain on an existing note head or sustain tail
+    const clickedSustainNote =
+      clickedNoteJewel ||
+      visibleNotes.find(
         (n) =>
           (activeInstrument === 'vocals' || n.lane === 7 || n.lane === hoveredLane) &&
           (n.lane !== 7 || activeNoteType === 'open' || Math.abs(n.tick - hoveredTick) < ticksPerBeat / 4) &&
           (Math.abs(n.tick - hoveredTick) < ticksPerBeat / 4 ||
-           (n.duration > 0 && hoveredTick >= n.tick && hoveredTick <= n.tick + n.duration + ticksPerBeat / 4)) &&
-          n.difficulty === activeDifficulty &&
-          n.instrument === activeInstrument
+            (n.duration > 0 && hoveredTick >= n.tick && hoveredTick <= n.tick + n.duration + ticksPerBeat / 4))
       );
 
-      if (clickedNote) {
-        pushHistory();
-        setDraggedNoteId(clickedNote.id);
-      } else {
-        // Place new note
-        const isPhrase = activeNoteType === 'star_power' || activeNoteType === 'solo';
-        let targetLane = activeNoteType === 'open' ? 7 : hoveredLane;
+    if (clickedSustainNote) {
+      pendingHistorySnapshotRef.current = JSON.parse(JSON.stringify(notes)) as Note[];
+      setDraggedNoteId(clickedSustainNote.id);
+      return;
+    }
 
-        if (activeInstrument === 'drums') {
-          if (activeNoteType === 'kick_pedal') {
-            targetLane = 0; // Strictly force Lane 0 (Bombo/Kick) regardless of click X coordinate
-          } else if (targetLane === 0) {
-            targetLane = 1; // Map leftmost lane to Red Snare if standard Pads is active
-          }
-        }
+    // Place new note (addNote pushes history itself)
+    const isPhrase = activeNoteType === 'star_power' || activeNoteType === 'solo';
+    let targetLane = activeNoteType === 'open' ? 7 : hoveredLane;
 
-        const newNote = addNote({
-          tick: hoveredTick,
-          lane: targetLane,
-          duration: isPhrase ? 192 : 0, // default 1 beat duration for newly placed phrases
-        });
-
-        // Enable immediate drag-to-sustain on newly placed notes
-        if (newNote && !isPhrase) {
-          setDraggedNoteId(newNote.id);
-        }
-
-        // If placing a new star power phrase, immediately transform any underlying notes!
-        if (activeNoteType === 'star_power') {
-          setTimeout(() => {
-            useChartStore.setState((state) => {
-              const latestPhrase = state.notes.find(n => n.type === 'star_power' && n.tick === hoveredTick);
-              if (latestPhrase) {
-                return {
-                  notes: state.notes.map(n => {
-                    if (n.instrument === activeInstrument && n.difficulty === activeDifficulty && n.id !== latestPhrase.id) {
-                      const isInside = n.tick >= latestPhrase.tick && n.tick <= (latestPhrase.tick + latestPhrase.duration);
-                      if (isInside && n.type !== 'star_power' && n.type !== 'kick_pedal' && n.type !== 'solo') {
-                        return { ...n, type: 'star_power' };
-                      }
-                    }
-                    return n;
-                  })
-                };
-              }
-              return {};
-            });
-          }, 50);
-        }
+    if (activeInstrument === 'drums') {
+      if (activeNoteType === 'kick_pedal') {
+        targetLane = 0; // Strictly force Lane 0 (Bombo/Kick) regardless of click X coordinate
+      } else if (targetLane === 0) {
+        targetLane = 1; // Map leftmost lane to Red Snare if standard Pads is active
       }
-    } else if (selectedTool === 'eraser') {
-      // Find note under cursor
-      const noteToDelete = notes.find(
-        (n) =>
-          (n.lane === 7 || n.lane === hoveredLane) &&
-          Math.abs(n.tick - hoveredTick) < ticksPerBeat / 8 &&
-          n.difficulty === activeDifficulty &&
-          n.instrument === activeInstrument
-      );
-      if (noteToDelete) {
-        removeNote(noteToDelete.id);
-        
-        // If deleting a Star Power phrase, revert any nested notes
-        if (noteToDelete.type === 'star_power') {
-          useChartStore.setState((state) => ({
-            notes: state.notes.map(n => {
-              if (n.instrument === activeInstrument && n.difficulty === activeDifficulty && n.type === 'star_power') {
-                const stillInsideAny = state.notes.some(other => 
-                  other.type === 'star_power' && 
-                  other.id !== noteToDelete.id && 
-                  n.tick >= other.tick && 
-                  n.tick <= (other.tick + other.duration)
-                );
-                if (!stillInsideAny && n.id !== noteToDelete.id) {
-                  return { ...n, type: 'strum' };
-                }
-              }
-              return n;
-            })
-          }));
-        }
-      }
+    }
+
+    const newNote = addNote({
+      tick: hoveredTick,
+      lane: targetLane,
+      duration: isPhrase ? 192 : 0, // default 1 beat duration for newly placed phrases
+    });
+
+    // Enable immediate drag-to-sustain on newly placed notes (history already pushed by addNote)
+    if (newNote && !isPhrase) {
+      pendingHistorySnapshotRef.current = null;
+      setDraggedNoteId(newNote.id);
     }
   };
 
@@ -1191,7 +1193,7 @@ export const ChartCanvas: React.FC = () => {
     setDraggedPhraseId(null);
     setDraggedPhraseEdge(null);
     setIsDraggingMinimap(false);
-    setDraggedMoveNoteId(null);
+    pendingHistorySnapshotRef.current = null;
 
     // Multi-Selection dragging / box selection cleanups
     setIsSelecting(false);
@@ -1204,13 +1206,17 @@ export const ChartCanvas: React.FC = () => {
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    if (e.shiftKey) {
+      const delta = e.deltaY > 0 ? -0.1 : 0.1;
+      setZoomX(zoomX + delta);
+      return;
+    }
     if (isPlaying) {
       togglePlay(); // Pause playback on manual scroll
     }
     const ticksPerInterval = ticksPerBeat / (quantization / 4);
     const scrollDirection = e.deltaY > 0 ? -1 : 1;
-    const multiplier = e.shiftKey ? 4 : 1;
-    const nextTick = currentTick + (scrollDirection * ticksPerInterval * multiplier);
+    const nextTick = currentTick + (scrollDirection * ticksPerInterval);
     setCurrentTick(Math.max(0, nextTick));
   };
 
@@ -1267,15 +1273,15 @@ export const ChartCanvas: React.FC = () => {
         onDoubleClick={handleDoubleClick}
         className="block w-full h-full"
         style={{ 
-          cursor: draggedMoveNoteId 
-            ? 'grabbing' 
-            : hoveredNoteId 
-              ? 'grab' 
-              : (draggedPhraseId || hoveredPhraseId) 
-                ? 'ns-resize' 
-                : selectedTool === 'eraser' 
-                  ? 'pointer' 
-                  : 'crosshair' 
+          cursor: isDraggingSelected
+            ? 'grabbing'
+            : selectedTool === 'eraser'
+              ? 'pointer'
+              : (draggedPhraseId || hoveredPhraseId)
+                ? 'ns-resize'
+                : hoveredNoteId && selectedTool === 'select'
+                  ? 'grab'
+                  : 'crosshair'
         }}
       />
 

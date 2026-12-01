@@ -1,14 +1,18 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Toolbar } from './features/editor/components/Toolbar';
 import { Sidebar } from './features/editor/components/Sidebar';
 import { ChartCanvas } from './features/editor/components/ChartCanvas';
 import { NoteTypePalette } from './features/editor/components/NoteTypePalette';
 import { KeyboardLegend } from './features/editor/components/KeyboardLegend';
 import { useChartStore } from './store/useChartStore';
-import { Disc, Music4, Cpu, Cloud, Upload, Download } from 'lucide-react';
+import { Disc, Music4, Cpu, Cloud, CloudOff, RefreshCw, Upload, Download, FileCode2 } from 'lucide-react';
 import { MetadataModal } from './features/editor/components/MetadataModal';
 import { APIClient } from './core/api';
+import { exportToChartFile, generateSongIniContent } from './core/chartExporter';
+import { parseChartFile } from './core/chartImporter';
 import Swal from 'sweetalert2';
+
+const HEALTHCHECK_INTERVAL_MS = 15_000;
 
 const App: React.FC = () => {
   const { 
@@ -21,13 +25,71 @@ const App: React.FC = () => {
     metadata, 
     processingJobId, 
     setAudioFile,
+    setBpm,
+    importChartData,
     coverFile,
     videoFile
   } = useChartStore();
   
   const [isMetadataOpen, setIsMetadataOpen] = useState(false);
+  const [bpmDraft, setBpmDraft] = useState(String(bpm));
+  const [apiHealth, setApiHealth] = useState<{
+    state: 'checking' | 'connected' | 'offline';
+    pipelineReady: boolean;
+    detail?: string;
+  }>({
+    state: 'checking',
+    pipelineReady: false,
+  });
+
   const currentChartNotes = notes.filter(n => n.instrument === activeInstrument && n.difficulty === activeDifficulty);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const chartInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setBpmDraft(String(bpm));
+  }, [bpm]);
+
+  const runHealthCheck = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setApiHealth({
+        state: 'offline',
+        pipelineReady: false,
+        detail: 'Navegador sin conexión',
+      });
+      return;
+    }
+
+    setApiHealth(prev => ({ ...prev, state: prev.state === 'connected' ? 'connected' : 'checking' }));
+    const result = await APIClient.checkHealth();
+    setApiHealth({
+      state: result.connected ? 'connected' : 'offline',
+      pipelineReady: result.pipelineReady,
+      detail: result.detail,
+    });
+  }, []);
+
+  useEffect(() => {
+    runHealthCheck();
+    const intervalId = setInterval(runHealthCheck, HEALTHCHECK_INTERVAL_MS);
+    window.addEventListener('online', runHealthCheck);
+    window.addEventListener('offline', runHealthCheck);
+
+    return () => {
+      clearInterval(intervalId);
+      window.removeEventListener('online', runHealthCheck);
+      window.removeEventListener('offline', runHealthCheck);
+    };
+  }, [runHealthCheck]);
+
+  const commitBpmDraft = () => {
+    const parsed = parseFloat(bpmDraft);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      setBpm(parsed);
+    } else {
+      setBpmDraft(String(bpm));
+    }
+  };
 
   const handleAudioUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -36,114 +98,46 @@ const App: React.FC = () => {
     }
   };
 
-  const exportToChartFile = (notesList: any[], beatsPerMin: number, activeMeta: typeof metadata, resolution: number = 192) => {
-    let output = `[Song]\n{\n  Name = "${activeMeta.name}"\n  Artist = "${activeMeta.artist}"\n  Charter = "${activeMeta.charter}"\n  Album = "${activeMeta.album}"\n  Year = "${activeMeta.year}"\n  Genre = "${activeMeta.genre}"\n  Offset = 0\n  Resolution = ${resolution}\n  Player2 = bass\n  Difficulty = 0\n  PreviewStart = 0\n  PreviewLength = 0\n  SyncTrack = 0\n}\n`;
-    output += `[SyncTrack]\n{\n  0 = TS 4\n  0 = B ${beatsPerMin * 1000}\n}\n`;
+  const handleChartImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
 
-    // 1. Serialize Vocals inside Events track as Clone Hero standard lyrics
-    let vocalNotes = notesList.filter(n => n.instrument === 'vocals' && n.difficulty === activeDifficulty);
-    if (vocalNotes.length === 0) {
-      const diffOrder: ('expert' | 'hard' | 'medium' | 'easy')[] = ['expert', 'hard', 'medium', 'easy'];
-      for (const d of diffOrder) {
-        const found = notesList.filter(n => n.instrument === 'vocals' && n.difficulty === d);
-        if (found.length > 0) {
-          vocalNotes = found;
-          break;
-        }
+    try {
+      const text = await file.text();
+      const parsed = parseChartFile(text);
+      if (parsed.notes.length === 0) {
+        Swal.fire({
+          title: 'Chart Vacío',
+          text: 'No se encontraron notas o letras válidas en el archivo .chart seleccionado.',
+          icon: 'warning',
+          background: '#09090b',
+          color: '#f4f4f5',
+          confirmButtonColor: '#8b5cf6',
+        });
+        return;
       }
-    }
 
-    // Sort lyrics by tick so they write chronologically
-    vocalNotes = [...vocalNotes].sort((a, b) => a.tick - b.tick);
-
-    output += `[Events]\n{\n`;
-    if (vocalNotes.length > 0) {
-      let isPhraseActive = false;
-      let wordsInPhrase = 0;
-      
-      for (let i = 0; i < vocalNotes.length; i++) {
-        const note = vocalNotes[i];
-        const prevNote = i > 0 ? vocalNotes[i - 1] : null;
-        
-        const shouldStartNewPhrase = 
-          note.phraseStart || 
-          (!isPhraseActive) || 
-          (note.phraseStart === undefined && ( (prevNote && (note.tick - prevNote.tick > 768)) || wordsInPhrase >= 6 ));
-        
-        if (shouldStartNewPhrase) {
-          if (isPhraseActive && prevNote) {
-            const endTick = prevNote.tick + (prevNote.duration || 96);
-            output += `  ${endTick} = E "phrase_end"\n`;
-          }
-          output += `  ${note.tick} = E "phrase_start"\n`;
-          isPhraseActive = true;
-          wordsInPhrase = 0;
-        }
-        
-        const lyricText = note.lyric || 'la';
-        output += `  ${note.tick} = E "lyric ${lyricText}"\n`;
-        wordsInPhrase++;
-        
-        if (note.phraseEnd || (note.phraseEnd === undefined && i === vocalNotes.length - 1)) {
-          const endTick = note.tick + (note.duration || 96);
-          output += `  ${endTick} = E "phrase_end"\n`;
-          isPhraseActive = false;
-        }
-      }
-      
-      if (isPhraseActive) {
-        const lastNote = vocalNotes[vocalNotes.length - 1];
-        const endTick = lastNote.tick + (lastNote.duration || 96);
-        output += `  ${endTick} = E "phrase_end"\n`;
-      }
-    }
-    output += `}\n`;
-    
-    // 2. Define the difficulty levels and instrument mappings
-    const difficulties = [
-      { key: 'easy', label: 'Easy' },
-      { key: 'medium', label: 'Medium' },
-      { key: 'hard', label: 'Hard' },
-      { key: 'expert', label: 'Expert' }
-    ] as const;
-
-    const instrumentTrackMap = {
-      guitar: 'Single',
-      bass: 'DoubleBass',
-      drums: 'Drums'
-    } as const;
-
-    // Loop over each combination of difficulty and instrument to serialize
-    difficulties.forEach(({ key: diffKey, label: diffLabel }) => {
-      Object.entries(instrumentTrackMap).forEach(([instKey, trackSuffix]) => {
-        const trackNotes = notesList
-          .filter(n => n.instrument === instKey && n.difficulty === diffKey)
-          .sort((a, b) => a.tick - b.tick);
-        
-        if (trackNotes.length > 0) {
-          output += `[${diffLabel}${trackSuffix}]\n{\n`;
-          trackNotes.forEach(note => {
-            if (note.type === 'star_power') {
-              output += `  ${note.tick} = S 2 ${note.duration}\n`;
-              output += `  ${note.tick} = N ${note.lane} ${note.duration}\n`;
-            } else if (note.type === 'solo') {
-              output += `  ${note.tick} = S 1 ${note.duration}\n`;
-              output += `  ${note.tick} = N ${note.lane} ${note.duration}\n`;
-            } else {
-              output += `  ${note.tick} = N ${note.lane} ${note.duration}\n`;
-              if (note.type === 'hopo') {
-                output += `  ${note.tick} = N 5 0\n`;
-              } else if (note.type === 'tap') {
-                output += `  ${note.tick} = N 6 0\n`;
-              }
-            }
-          });
-          output += `}\n`;
-        }
+      importChartData(parsed);
+      Swal.fire({
+        title: 'Chart Importado',
+        text: `Se cargaron ${parsed.notes.length} notas/eventos a ${parsed.bpm} BPM (Resolución ${parsed.ticksPerBeat}).`,
+        icon: 'success',
+        background: '#09090b',
+        color: '#f4f4f5',
+        confirmButtonColor: '#8b5cf6',
       });
-    });
-    
-    return output;
+    } catch (err) {
+      console.error('Failed to import .chart file:', err);
+      Swal.fire({
+        title: 'Error al Importar',
+        text: 'No se pudo leer el archivo .chart.',
+        icon: 'error',
+        background: '#09090b',
+        color: '#f4f4f5',
+        confirmButtonColor: '#8b5cf6',
+      });
+    }
   };
 
   const handleExportChart = async (customMeta?: typeof metadata) => {
@@ -153,29 +147,11 @@ const App: React.FC = () => {
       const zip = new JSZip();
 
       // 1. Generate notes.chart
-      const chartContent = exportToChartFile(notes, bpm, activeMeta);
+      const chartContent = exportToChartFile(notes, bpm, activeMeta, activeDifficulty);
       zip.file("notes.chart", chartContent);
 
       // 2. Generate song.ini metadata file using customized fields
-      const maxTick = notes.length > 0 ? Math.max(...notes.map(n => n.tick)) : 1000;
-      const songLengthMs = Math.floor((maxTick / 192) * (60 / bpm) * 1000);
-
-      const songIniContent = `[song]
-name = ${activeMeta.name}
-artist = ${activeMeta.artist}
-charter = ${activeMeta.charter}
-album = ${activeMeta.album}
-year = ${activeMeta.year}
-genre = ${activeMeta.genre}
-song_length = ${songLengthMs}
-diff_guitar = ${activeMeta.diff_guitar}
-diff_bass = ${activeMeta.diff_bass}
-diff_drums = ${activeMeta.diff_drums}
-diff_vocals = ${activeMeta.diff_vocals}
-diff_band = ${activeMeta.diff_band}
-preview_start_time = 0
-loading_phrase = Created in Mooncharts Pro!
-`;
+      const songIniContent = generateSongIniContent(notes, bpm, activeMeta);
       zip.file("song.ini", songIniContent);
 
       // 2b. Package Album Cover Art (album.png) with client-side canvas resizing to 512x512
@@ -183,8 +159,10 @@ loading_phrase = Created in Mooncharts Pro!
         try {
           const resizePromise = () => new Promise<Blob>((resolve) => {
             const img = new Image();
-            img.src = URL.createObjectURL(coverFile);
+            const coverObjectUrl = URL.createObjectURL(coverFile);
+            img.src = coverObjectUrl;
             img.onload = () => {
+              URL.revokeObjectURL(coverObjectUrl);
               const canvas = document.createElement('canvas');
               canvas.width = 512;
               canvas.height = 512;
@@ -202,7 +180,10 @@ loading_phrase = Created in Mooncharts Pro!
                 resolve(coverFile);
               }
             };
-            img.onerror = () => resolve(coverFile);
+            img.onerror = () => {
+              URL.revokeObjectURL(coverObjectUrl);
+              resolve(coverFile);
+            };
           });
           
           const coverBlob = await resizePromise();
@@ -234,15 +215,9 @@ loading_phrase = Created in Mooncharts Pro!
 
       if (processingJobId && !processingJobId.startsWith('mock') && !processingJobId.startsWith('api-')) {
         try {
-          const token = await APIClient.authenticate();
-          const response = await fetch(`http://localhost:8000/api/v1/audio/download/stem/${processingJobId}/song`, {
-            headers: { 'Authorization': `Bearer ${token}` }
-          });
-          if (response.ok) {
-            audioData = await response.arrayBuffer();
-            isOgg = true;
-            console.log("Successfully fetched song.ogg from backend Celery MSS output!");
-          }
+          audioData = await APIClient.downloadStem(processingJobId, 'song');
+          isOgg = true;
+          console.log("Successfully fetched song.ogg from backend Celery MSS output!");
         } catch (err) {
           console.warn("FastAPI offline or failed to fetch song.ogg, falling back to original upload.", err);
         }
@@ -302,9 +277,32 @@ loading_phrase = Created in Mooncharts Pro!
             <Music4 size={11} className="text-blue-500" />
             <span>Pista: <strong className="text-zinc-200">{songName}</strong></span>
           </div>
-          <div className="flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted">
-            <span>BPM: <strong className="text-zinc-200">{bpm}</strong></span>
-          </div>
+          <label
+            className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-900 border border-dark-border focus-within:border-blue-500 text-[10px] text-dark-muted transition-colors"
+            title="Editar tempo (20 - 400 BPM)"
+          >
+            <span>BPM:</span>
+            <input
+              type="number"
+              min={20}
+              max={400}
+              step={0.5}
+              aria-label="BPM de la canción"
+              value={bpmDraft}
+              onChange={(e) => setBpmDraft(e.target.value)}
+              onBlur={commitBpmDraft}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  commitBpmDraft();
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  setBpmDraft(String(bpm));
+                  e.currentTarget.blur();
+                }
+              }}
+              className="w-12 bg-transparent text-zinc-100 font-bold font-mono text-[11px] text-center focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+            />
+          </label>
           <div className="flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted">
             <span>Notas en Pista: <strong className="text-zinc-200">{currentChartNotes.length}</strong></span>
           </div>
@@ -319,6 +317,13 @@ loading_phrase = Created in Mooncharts Pro!
             accept=".mp3,.wav" 
             className="hidden" 
           />
+          <input
+            type="file"
+            ref={chartInputRef}
+            onChange={handleChartImport}
+            accept=".chart"
+            className="hidden"
+          />
           <button
             onClick={() => fileInputRef.current?.click()}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
@@ -326,6 +331,15 @@ loading_phrase = Created in Mooncharts Pro!
           >
             <Upload size={13} className="text-blue-400" />
             <span>Cargar MP3/WAV</span>
+          </button>
+
+          <button
+            onClick={() => chartInputRef.current?.click()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            title="Importar archivo notes.chart existente"
+          >
+            <FileCode2 size={13} className="text-purple-400" />
+            <span>Importar .chart</span>
           </button>
           
           <button
@@ -340,11 +354,44 @@ loading_phrase = Created in Mooncharts Pro!
 
         {/* API connection state */}
         <div className="flex items-center gap-2 text-xs">
-          <div className="flex items-center gap-1.5 text-emerald-400 bg-emerald-950/20 border border-emerald-900/40 px-2 py-0.5 rounded-md font-semibold text-[10px]">
-            <Cloud size={11} /> Conectado a FastAPI (Port 8000)
-          </div>
-          <div className="flex items-center gap-1.5 text-purple-400 bg-purple-950/20 border border-purple-900/40 px-2 py-0.5 rounded-md font-semibold text-[10px]">
-            <Cpu size={11} /> Madmom/Demucs Pipeline Ready
+          <button
+            type="button"
+            onClick={runHealthCheck}
+            title={apiHealth.detail ? `Estado: ${apiHealth.detail} (clic para verificar)` : 'Clic para verificar conexión con FastAPI'}
+            className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md font-semibold text-[10px] border transition-colors cursor-pointer ${
+              apiHealth.state === 'connected'
+                ? 'text-emerald-400 bg-emerald-950/20 border-emerald-900/40 hover:bg-emerald-950/40'
+                : apiHealth.state === 'checking'
+                  ? 'text-amber-400 bg-amber-950/20 border-amber-900/40'
+                  : 'text-rose-400 bg-rose-950/20 border-rose-900/40 hover:bg-rose-950/40'
+            }`}
+          >
+            {apiHealth.state === 'connected' ? (
+              <>
+                <Cloud size={11} /> FastAPI Conectado
+              </>
+            ) : apiHealth.state === 'checking' ? (
+              <>
+                <RefreshCw size={11} className="animate-spin" /> Verificando FastAPI...
+              </>
+            ) : (
+              <>
+                <CloudOff size={11} /> FastAPI Desconectado
+              </>
+            )}
+          </button>
+
+          <div
+            className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md font-semibold text-[10px] border ${
+              apiHealth.state === 'connected' && apiHealth.pipelineReady
+                ? 'text-purple-400 bg-purple-950/20 border-purple-900/40'
+                : 'text-zinc-400 bg-zinc-900/60 border-dark-border'
+            }`}
+          >
+            <Cpu size={11} />
+            {apiHealth.state === 'connected' && apiHealth.pipelineReady
+              ? 'Madmom/Demucs Pipeline Ready'
+              : 'Pipeline Offline'}
           </div>
         </div>
       </header>

@@ -1,11 +1,12 @@
 import React from 'react';
-import { useChartStore, Note, AISuggestion } from '../../../store/useChartStore';
+import { useChartStore, Note } from '../../../store/useChartStore';
 import { 
-  Sliders, Cpu, Sparkles, AlertTriangle, CheckCircle, 
+  Sliders, Cpu, Sparkles, AlertTriangle, Waves,
   Volume2, Activity, Trash2, Check, RefreshCw 
 } from 'lucide-react';
 import { APIClient } from '../../../core/api';
 import { audioEngine } from '../../../core/audio/audioEngine';
+import { parseTimestampedLyrics } from '../../../core/lyricsParser';
 import Swal from 'sweetalert2';
 
 export const Sidebar: React.FC = () => {
@@ -21,7 +22,6 @@ export const Sidebar: React.FC = () => {
     validationWarnings,
     audioFile,
     activeInstrument,
-    activeDifficulty,
     setStemVolume,
     setProcessingJob,
     setSuggestions,
@@ -51,33 +51,6 @@ export const Sidebar: React.FC = () => {
       };
       reader.readAsText(file);
     }
-  };
-
-  const parseTimestampedLyrics = (text: string) => {
-    const lines = text.split('\n');
-    const result: { seconds: number; text: string }[] = [];
-    const regex = /\[(\d{1,2}:)?(\d{1,2}):(\d{1,2})(\.\d+)?\]|\[(\d+(\.\d+)?)\]/;
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      
-      const match = trimmed.match(regex);
-      if (match) {
-        let seconds = 0;
-        if (match[5] !== undefined) {
-          seconds = parseFloat(match[5]);
-        } else {
-          const hoursPart = match[1] ? parseFloat(match[1].replace(':', '')) : 0;
-          const minutes = parseFloat(match[2]);
-          const secs = parseFloat(match[3]) + (match[4] ? parseFloat(match[4]) : 0);
-          seconds = hoursPart * 3600 + minutes * 60 + secs;
-        }
-        const textPart = trimmed.replace(match[0], '').trim();
-        result.push({ seconds, text: textPart });
-      }
-    }
-    return result;
   };
 
   const handleSyncTimestampedLyrics = () => {
@@ -145,6 +118,52 @@ export const Sidebar: React.FC = () => {
       color: '#f4f4f5',
       confirmButtonColor: '#8b5cf6',
     });
+  };
+
+  const handleLocalDSPAnalysis = async () => {
+    const targetFile = stemFile || audioFile;
+    if (!targetFile) {
+      Swal.fire({
+        title: 'Falta Archivo de Audio',
+        text: 'Carga un archivo MP3/WAV maestro en el encabezado o selecciona un Stem antes de analizar localmente.',
+        icon: 'warning',
+        background: '#09090b',
+        color: '#f4f4f5',
+        confirmButtonColor: '#8b5cf6',
+      });
+      return;
+    }
+
+    setProcessingJob('local-dsp', 'processing');
+    try {
+      const { bpm, ticksPerBeat } = useChartStore.getState();
+      const peaks = await audioEngine.analyzeFilePeaks(targetFile, bpm, ticksPerBeat, activeInstrument);
+      setSuggestions(peaks);
+      setWarnings([]);
+      setProcessingJob('local-dsp', 'completed');
+
+      if (peaks.length === 0) {
+        Swal.fire({
+          title: 'Sin Transientes Detectados',
+          text: 'No se detectaron picos rítmicos claros por encima del umbral en este audio.',
+          icon: 'info',
+          background: '#09090b',
+          color: '#f4f4f5',
+          confirmButtonColor: '#8b5cf6',
+        });
+      }
+    } catch (err) {
+      console.warn('Local DSP peak analysis failed:', err);
+      setProcessingJob(null, 'failed');
+      Swal.fire({
+        title: 'Error en Análisis Local',
+        text: 'No se pudo decodificar el archivo de audio en el navegador.',
+        icon: 'error',
+        background: '#09090b',
+        color: '#f4f4f5',
+        confirmButtonColor: '#8b5cf6',
+      });
+    }
   };
 
   const handleTriggerAI = async () => {
@@ -347,6 +366,18 @@ export const Sidebar: React.FC = () => {
                   placeholder="Escribe o edita la letra aquí..."
                   className="w-full flex-grow min-h-[150px] bg-zinc-950 border border-dark-border text-[10px] text-zinc-300 rounded p-2 outline-none resize-none font-mono focus:border-cyan-500"
                 />
+                <button
+                  onClick={handleLocalDSPAnalysis}
+                  disabled={processingStatus === 'processing' || !audioFile}
+                  className={`w-full shrink-0 py-1.5 px-2 font-bold text-[10px] rounded border transition-all flex items-center justify-center gap-1.5 ${
+                    processingStatus === 'processing' || !audioFile
+                      ? 'bg-zinc-800 text-zinc-500 border-zinc-700/50 cursor-not-allowed'
+                      : 'bg-cyan-700 hover:bg-cyan-600 text-white border-cyan-500/30 active:scale-[0.98] cursor-pointer'
+                  }`}
+                >
+                  <Waves size={12} />
+                  {processingStatus === 'processing' ? 'Analizando audio...' : 'Detectar Picos Vocales (DSP Offline)'}
+                </button>
               </div>
             ) : (
               <div className="flex flex-col flex-grow gap-2">
@@ -389,23 +420,39 @@ export const Sidebar: React.FC = () => {
               </div>
             </div>
 
-            {/* Trigger analysis button */}
-            <button
-              onClick={handleTriggerAI}
-              disabled={processingStatus === 'processing' || (!stemFile && activeInstrument !== 'vocals')}
-              className={`w-full py-2 px-3 rounded-lg flex items-center justify-center gap-2 text-xs font-bold transition-all ${
-                processingStatus === 'processing'
-                  ? 'bg-purple-950/40 border border-purple-800 text-purple-400 cursor-not-allowed'
-                  : (!stemFile && activeInstrument !== 'vocals')
-                    ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed border border-zinc-700/50'
-                    : 'bg-purple-600 hover:bg-purple-700 text-white shadow-lg shadow-purple-600/10 active:scale-[0.98]'
-              }`}
-            >
-              <Sparkles size={14} />
-              {processingStatus === 'processing' 
-                ? (activeInstrument === 'vocals' ? 'Sincronizando lírica...' : 'Analizando audio...') 
-                : (activeInstrument === 'vocals' ? 'Autogenerar Lírica con IA' : 'Autogenerar Notas con IA')}
-            </button>
+            {/* Trigger analysis buttons */}
+            <div className="space-y-2">
+              <button
+                onClick={handleTriggerAI}
+                disabled={processingStatus === 'processing' || !stemFile}
+                className={`w-full py-2 px-3 rounded-lg flex items-center justify-center gap-2 text-xs font-bold transition-all ${
+                  processingStatus === 'processing'
+                    ? 'bg-purple-950/40 border border-purple-800 text-purple-400 cursor-not-allowed'
+                    : !stemFile
+                      ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed border border-zinc-700/50'
+                      : 'bg-purple-600 hover:bg-purple-700 text-white shadow-lg shadow-purple-600/10 active:scale-[0.98]'
+                }`}
+              >
+                <Sparkles size={14} />
+                {processingStatus === 'processing' ? 'Analizando audio...' : 'Autogenerar Notas con IA'}
+              </button>
+
+              <button
+                onClick={handleLocalDSPAnalysis}
+                disabled={processingStatus === 'processing' || (!stemFile && !audioFile)}
+                title="Analiza transientes en tu navegador sin depender del servidor FastAPI"
+                className={`w-full py-1.5 px-3 rounded-lg flex items-center justify-center gap-2 text-[11px] font-bold border transition-all ${
+                  processingStatus === 'processing' || (!stemFile && !audioFile)
+                    ? 'bg-zinc-900 text-zinc-500 border-zinc-800 cursor-not-allowed'
+                    : 'bg-zinc-900 hover:bg-zinc-800 text-blue-400 hover:text-blue-300 border-blue-900/50 active:scale-[0.98] cursor-pointer'
+                }`}
+              >
+                <Waves size={13} />
+                Analizar localmente (DSP Offline)
+              </button>
+            </div>
+          </>
+        )}
 
             {/* AI Recommendations Dashboard */}
             <div className="mt-4 flex-grow flex flex-col">
@@ -428,7 +475,7 @@ export const Sidebar: React.FC = () => {
                 {aiSuggestions.length === 0 ? (
                   <div className="border border-dashed border-dark-border rounded-lg p-4 text-center text-xs text-dark-muted flex flex-col items-center justify-center gap-2">
                     <Activity size={18} className="text-dark-muted opacity-40 animate-pulse" />
-                    <span>No hay sugerencias de notas listas. Ejecuta el pipeline de IA arriba.</span>
+                    <span>No hay sugerencias de notas listas. Ejecuta el análisis de IA o DSP local.</span>
                   </div>
                 ) : (
                   aiSuggestions.map((sug) => (
@@ -461,8 +508,23 @@ export const Sidebar: React.FC = () => {
                 )}
               </div>
             </div>
-          </>
-        )}
+
+            {filteredWarnings.length > 0 && (
+              <div className="mt-3 space-y-1.5">
+                <span className="text-[10px] font-bold text-amber-400 uppercase tracking-wider flex items-center gap-1">
+                  <AlertTriangle size={11} /> Alertas de Chart ({filteredWarnings.length})
+                </span>
+                {filteredWarnings.map((warn) => (
+                  <div
+                    key={warn.id}
+                    className="bg-amber-950/20 border border-amber-900/40 rounded-lg px-2.5 py-1.5 text-[10px] text-amber-200 flex items-start gap-1.5"
+                  >
+                    <AlertTriangle size={11} className="text-amber-400 shrink-0 mt-0.5" />
+                    <span>{warn.message}</span>
+                  </div>
+                ))}
+              </div>
+            )}
       </div>
 
       {/* 3. Real-time Clear Panel */}

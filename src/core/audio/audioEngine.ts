@@ -1,9 +1,14 @@
 // High Performance Multitrack & DSP Web Audio Engine.
-import { AISuggestion, Note } from '../../store/useChartStore';
+import { AISuggestion } from '../../store/useChartStore';
+import { APIClient } from '../api';
+import { analyzeChannelPeaks } from './peakAnalyzer';
+import { computeWaveformEnvelope, WaveformEnvelope } from './waveform';
 
 class AudioEngine {
   private ctx: AudioContext | null = null;
   private audio: HTMLAudioElement | null = null;
+  private masterFile: File | null = null;
+  private audioObjectUrl: string | null = null;
   private audioSourceNode: MediaElementAudioSourceNode | null = null;
   
   // Real stems buffers (loaded from backend Demucs output)
@@ -23,17 +28,19 @@ class AudioEngine {
   private filterHighs: BiquadFilterNode | null = null;
   
   private decodedBuffer: AudioBuffer | null = null;
+  private waveformEnvelope: WaveformEnvelope | null = null;
+  private waveformListeners = new Set<(env: WaveformEnvelope | null) => void>();
   private currentTime: number = 0;
   private isPlaying: boolean = false;
   private startTime: number = 0;
   private onTimeUpdateCallback: ((time: number) => void) | null = null;
-  private tickerInterval: any = null;
+  private tickerInterval: ReturnType<typeof setInterval> | null = null;
 
   constructor() {}
 
   private initContext() {
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       
       // Initialize GainNode for each channel
@@ -47,13 +54,37 @@ class AudioEngine {
     }
   }
 
+  private updateWaveformFromBuffer(buffer: AudioBuffer | null) {
+    this.waveformEnvelope = buffer
+      ? computeWaveformEnvelope(buffer.getChannelData(0), buffer.sampleRate, 50)
+      : null;
+    this.waveformListeners.forEach((cb) => cb(this.waveformEnvelope));
+  }
+
+  public getWaveformEnvelope(): WaveformEnvelope | null {
+    return this.waveformEnvelope;
+  }
+
+  public onWaveformReady(callback: (env: WaveformEnvelope | null) => void): () => void {
+    this.waveformListeners.add(callback);
+    return () => {
+      this.waveformListeners.delete(callback);
+    };
+  }
+
   public setFile(file: File) {
     this.initContext();
     this.clearStems();
+    this.masterFile = file;
     this.decodedBuffer = null;
+    this.updateWaveformFromBuffer(null);
     
     if (this.audio) {
       this.audio.pause();
+    }
+    if (this.audioObjectUrl) {
+      URL.revokeObjectURL(this.audioObjectUrl);
+      this.audioObjectUrl = null;
     }
     
     // Decode audio file array buffer for offline high-precision peak transient analysis!
@@ -66,6 +97,7 @@ class AudioEngine {
           await this.ctx.resume();
         }
         this.decodedBuffer = await this.ctx!.decodeAudioData(arrayBuffer);
+        this.updateWaveformFromBuffer(this.decodedBuffer);
         console.log("Decoded audio successfully for precision transient analysis. Duration:", this.decodedBuffer.duration);
       } catch (err) {
         console.warn("Could not decode audio buffer for analysis:", err);
@@ -74,6 +106,7 @@ class AudioEngine {
     fileReader.readAsArrayBuffer(file);
     
     const url = URL.createObjectURL(file);
+    this.audioObjectUrl = url;
     this.audio = new Audio(url);
     this.audio.crossOrigin = 'anonymous';
 
@@ -121,160 +154,49 @@ class AudioEngine {
       return [];
     }
 
-    const channelData = this.decodedBuffer.getChannelData(0);
-    const sampleRate = this.decodedBuffer.sampleRate;
-    const peaks: AISuggestion[] = [];
-    
-    // We analyze RMS energy in 45ms windows
-    const windowSize = Math.floor(sampleRate * 0.045);
-    let previousEnergy = 0;
-    
-    for (let i = 0; i < channelData.length; i += windowSize) {
-      const windowSample = channelData.slice(i, i + windowSize);
-      if (windowSample.length === 0) continue;
-      
-      let sum = 0;
-      for (let j = 0; j < windowSample.length; j++) {
-        sum += windowSample[j] * windowSample[j];
-      }
-      const energy = Math.sqrt(sum / windowSample.length);
-      
-      // Dynamic onset thresholding
-      if (energy > 0.09 && energy > previousEnergy * 1.45) {
-        const timeSecs = i / sampleRate;
-        const beats = timeSecs * (bpm / 60);
-        const tick = Math.floor(beats * ticksPerBeat);
-        
-        // Quantize/Snap to nearest 1/16 note (48 ticks at 192 ticks per beat)
-        const snapTicks = 48;
-        const snappedTick = Math.round(tick / snapTicks) * snapTicks;
-        
-        // Custom, highly realistic note/lane distributions per instrument
-        let lane = 0;
-        let reasons: string[] = [];
-        let duration = 0;
-        let type: Note['type'] = 'strum';
-        const lanesToPush: number[] = [];
+    const results = analyzeChannelPeaks(
+      this.decodedBuffer.getChannelData(0),
+      this.decodedBuffer.sampleRate,
+      bpm,
+      ticksPerBeat,
+      instrument
+    );
+    console.log(`DSP Peak Analysis finished for [${instrument}]. Detected ${results.length} note transient peaks.`);
+    return results;
+  }
 
-        if (instrument === 'guitar') {
-          // Standard distributed guitar notes
-          lane = Math.floor((snappedTick / snapTicks * 3 + 1) % 5);
-          lanesToPush.push(lane);
-          
-          // Random sustains for high energy or cyclic beats (e.g. every 16th peak)
-          if (energy > 0.16 && snappedTick % 384 === 0) {
-            duration = 192; // 1 beat sustain
-          } else if (energy > 0.20 && snappedTick % 768 === 0) {
-            duration = 384; // 2 beat sustain
-          }
-
-          // Dynamic Star Power and Solo sections!
-          if (snappedTick > 0 && snappedTick % 1536 === 0) {
-            type = 'star_power';
-            duration = 384; // Star power spans 2 beats
-            reasons = ['Star Power activation phrase!'];
-          } else if (snappedTick > 0 && snappedTick % 3072 === 0) {
-            type = 'solo';
-            duration = 768; // Solo spans 4 beats
-            reasons = ['Guitar Solo Section!'];
-          } else {
-            // Dynamic Hopos and Taps for close notes!
-            const isHopo = snappedTick % 96 === 0;
-            type = isHopo ? (snappedTick % 192 === 0 ? 'tap' : 'hopo') : 'strum';
-            
-            reasons = [
-              isHopo ? 'HOPO Transition' : 'Guitar Transient Match',
-              'Strum Harmonic Onset',
-              'Guitar pitch detected',
-              'Strum peak shift'
-            ];
-
-            // Generate multi-note chords (2-note or 3-note) on beats/high energy!
-            if (snappedTick % 192 === 0 || energy > 0.17) {
-              const chordLane = (lane + 1) % 5;
-              lanesToPush.push(chordLane);
-              
-              if (energy > 0.22 && snappedTick % 384 === 0) {
-                const thirdLane = (lane + 3) % 5;
-                lanesToPush.push(thirdLane);
-              }
-            }
-          }
-        } else if (instrument === 'bass') {
-          // Simpler bass lines using lower lanes
-          lane = Math.floor((snappedTick / snapTicks * 2) % 3);
-          lanesToPush.push(lane);
-          
-          if (energy > 0.18 && snappedTick % 768 === 0) {
-            duration = 192; // 1 beat sustain for bass notes
-          }
-
-          // Occasional double notes/power chords on bass
-          if (energy > 0.21 && snappedTick % 384 === 0) {
-            lanesToPush.push((lane + 1) % 3);
-          }
-          
-          reasons = [
-            'Bass Line Groove Match',
-            'Sub-bass Low End Transient',
-            'Pluck Harmonic Alignment',
-            'Bass pitch peak'
-          ];
-        } else if (instrument === 'drums') {
-          // Drums notes distributed across cymbals/snare and lane 0 kick blocks
-          lane = Math.floor((snappedTick / snapTicks * 7) % 5);
-          lanesToPush.push(lane);
-          type = lane === 0 ? 'kick_pedal' : 'strum';
-          
-          reasons = [
-            'Drum Transient Sync',
-            'Snare transient sync',
-            'Kick drum sync',
-            'Snare Accent Match',
-            'Hi-Hat Hit Alignment',
-            'Tom Fill Transient'
-          ];
-        } else { // vocals
-          // Vocals spacing
-          lane = Math.floor((snappedTick / snapTicks * 11 + 2) % 5);
-          lanesToPush.push(lane);
-          reasons = [
-            'Vocal Syllable Onset',
-            'Melodic Vocal Peak',
-            'Vibrato Accent Alignment',
-            'Pitch Peak Shift'
-          ];
-        }
-
-        const confidence = Math.min(0.99, 0.70 + energy * 0.6);
-        const reason = reasons[Math.floor((snappedTick / snapTicks) % reasons.length)] || 'Audio onset';
-        
-        lanesToPush.forEach((l) => {
-          peaks.push({
-            id: `ai-prec-${snappedTick}-${l}-${instrument}`,
-            tick: snappedTick,
-            lane: l,
-            confidence: l === lane ? confidence : confidence * 0.9,
-            reason: l === lane ? reason : 'Harmonic chord alignment',
-            duration,
-            type
-          });
-        });
-      }
-      previousEnergy = energy;
+  public async analyzeFilePeaks(
+    file: File,
+    bpm: number,
+    ticksPerBeat: number,
+    instrument: string = 'guitar'
+  ): Promise<AISuggestion[]> {
+    this.initContext();
+    if (this.ctx && this.ctx.state === 'suspended') {
+      await this.ctx.resume();
     }
-    
-    // De-duplicate overlapping ticks on same lanes
-    const uniqueMap = new Map<string, any>();
-    peaks.forEach(p => {
-      const key = `${p.tick}-${p.lane}`;
-      if (!uniqueMap.has(key) || uniqueMap.get(key).confidence < p.confidence) {
-        uniqueMap.set(key, p);
+
+    let buffer: AudioBuffer;
+    if (file === this.masterFile && this.decodedBuffer) {
+      buffer = this.decodedBuffer;
+    } else {
+      const arrayBuffer = await file.arrayBuffer();
+      buffer = await this.ctx!.decodeAudioData(arrayBuffer);
+      if (file === this.masterFile) {
+        this.decodedBuffer = buffer;
+        this.updateWaveformFromBuffer(buffer);
       }
-    });
-    
-    console.log(`DSP Peak Analysis finished for [${instrument}]. Detected ${uniqueMap.size} highly precise note transient peaks.`);
-    return Array.from(uniqueMap.values()).sort((a, b) => a.tick - b.tick);
+    }
+
+    const results = analyzeChannelPeaks(
+      buffer.getChannelData(0),
+      buffer.sampleRate,
+      bpm,
+      ticksPerBeat,
+      instrument
+    );
+    console.log(`Offline DSP Peak Analysis finished for [${instrument}]. Detected ${results.length} note transient peaks.`);
+    return results;
   }
 
   public async loadStemsFromBackend(jobId: string) {
@@ -286,19 +208,24 @@ class AudioEngine {
       this.audio.pause();
       this.audio = null;
     }
+    if (this.audioObjectUrl) {
+      URL.revokeObjectURL(this.audioObjectUrl);
+      this.audioObjectUrl = null;
+    }
 
     const stemNames = ['vocals', 'guitar', 'bass', 'drums', 'song'];
     
     for (const name of stemNames) {
       try {
         console.log(`Loading stem: ${name} for job: ${jobId}...`);
-        const res = await fetch(`http://localhost:8000/api/v1/audio/download/stem/${jobId}/${name}`);
-        if (!res.ok) continue;
-        const arrayBuffer = await res.arrayBuffer();
+        const arrayBuffer = await APIClient.downloadStem(jobId, name);
         const audioBuffer = await this.ctx!.decodeAudioData(arrayBuffer);
         
         const key = name === 'vocals' ? 'vocals' : (name === 'song' ? 'song' : name);
         this.stems[key] = { buffer: audioBuffer, source: null };
+        if (key === 'song' || !this.waveformEnvelope) {
+          this.updateWaveformFromBuffer(audioBuffer);
+        }
       } catch (err) {
         console.warn(`Could not load stem ${name}:`, err);
       }
@@ -324,7 +251,7 @@ class AudioEngine {
       const stem = this.stems[name];
       if (stem && stem.buffer) {
         if (stem.source) {
-          try { stem.source.stop(); } catch(e){}
+          this.stopSource(stem.source);
         }
         const source = this.ctx!.createBufferSource();
         source.buffer = stem.buffer;
@@ -358,7 +285,7 @@ class AudioEngine {
     Object.keys(this.stems).forEach(name => {
       const stem = this.stems[name];
       if (stem && stem.source) {
-        try { stem.source.stop(); } catch(e){}
+        this.stopSource(stem.source);
         stem.source = null;
       }
     });
@@ -425,11 +352,19 @@ class AudioEngine {
     return this.currentTime;
   }
 
+  private stopSource(source: AudioBufferSourceNode) {
+    try {
+      source.stop();
+    } catch {
+      // Source may already be stopped
+    }
+  }
+
   private clearStems() {
     Object.keys(this.stems).forEach(name => {
       const stem = this.stems[name];
       if (stem && stem.source) {
-        try { stem.source.stop(); } catch(e){}
+        this.stopSource(stem.source);
       }
       this.stems[name] = null;
     });

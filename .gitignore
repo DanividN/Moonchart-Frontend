@@ -2,3 +2,6 @@
 dist/
 node_modules/
 context_files/*
+.env
+.env.local
+.env.*.local

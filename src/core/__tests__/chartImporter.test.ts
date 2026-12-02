@@ -98,11 +98,20 @@ describe('chartImporter', () => {
       ],
       140,
       meta,
-      'expert'
+      'expert',
+      192,
+      [
+        { tick: 0, numerator: 3, denominator: 4 },
+        { tick: 1152, numerator: 6, denominator: 8 },
+      ]
     );
 
     const reimported = parseChartFile(exported);
     expect(reimported.bpm).toBe(140);
+    expect(reimported.timeSignatures).toEqual([
+      { tick: 0, numerator: 3, denominator: 4 },
+      { tick: 1152, numerator: 6, denominator: 8 },
+    ]);
     expect(reimported.metadata.name).toBe('Round Trip');
     expect(reimported.notes).toHaveLength(2);
     expect(reimported.notes[1]).toMatchObject({ tick: 384, lane: 2, duration: 96, type: 'hopo' });

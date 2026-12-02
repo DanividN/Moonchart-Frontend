@@ -33,7 +33,10 @@ class AudioEngine {
   private waveformListeners = new Set<(env: WaveformEnvelope | null) => void>();
   private currentTime: number = 0;
   private isPlaying: boolean = false;
-  private startTime: number = 0;
+  private playbackRate: number = 1.0;
+  private baseSongTime: number = 0;
+  private playStartCtxTime: number = 0;
+  private clapNoiseBuffer: AudioBuffer | null = null;
   private onTimeUpdateCallback: ((time: number) => void) | null = null;
   private tickerInterval: ReturnType<typeof setInterval> | null = null;
   private waveformPeaks: { min: number; max: number }[] = [];
@@ -53,6 +56,15 @@ class AudioEngine {
         gain.connect(this.ctx!.destination);
         this.gains[ch] = gain;
       });
+
+      // Pre-compute short white-noise buffer for low-latency clap / hit sound
+      const noiseLen = Math.floor(this.ctx.sampleRate * 0.04);
+      const noiseBuf = this.ctx.createBuffer(1, noiseLen, this.ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < noiseLen; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (noiseLen * 0.25));
+      }
+      this.clapNoiseBuffer = noiseBuf;
     }
   }
 
@@ -216,7 +228,7 @@ class AudioEngine {
       this.audioObjectUrl = null;
     }
 
-    const stemNames = ['vocals', 'guitar', 'bass', 'drums', 'song'];
+    const stemNames = ['vocals', 'guitar', 'bass', 'drums', 'backing', 'song'];
     
     for (const name of stemNames) {
       try {
@@ -259,6 +271,7 @@ class AudioEngine {
           const startTimeCtx = this.ctx!.currentTime;
           const source = this.ctx!.createBufferSource();
           source.buffer = audioBuffer;
+          source.playbackRate.setValueAtTime(this.playbackRate, startTimeCtx);
           source.connect(this.gains[stem] || this.ctx!.destination);
           const offset = Math.min(this.currentTime, audioBuffer.duration);
           source.start(startTimeCtx, offset);
@@ -302,12 +315,14 @@ class AudioEngine {
     if (this.isPlaying) return;
 
     if (this.audio) {
+      this.audio.playbackRate = this.playbackRate;
       this.audio.play().catch(console.warn);
     }
 
     const startTimeCtx = this.ctx!.currentTime;
-    this.startTime = startTimeCtx - this.currentTime;
-    
+    this.baseSongTime = this.currentTime;
+    this.playStartCtxTime = startTimeCtx;
+
     Object.keys(this.stems).forEach(name => {
       const stem = this.stems[name];
       if (stem && stem.buffer) {
@@ -316,6 +331,7 @@ class AudioEngine {
         }
         const source = this.ctx!.createBufferSource();
         source.buffer = stem.buffer;
+        source.playbackRate.setValueAtTime(this.playbackRate, startTimeCtx);
         source.connect(this.gains[name] || this.ctx!.destination);
         const offset = Math.min(this.currentTime, stem.buffer.duration);
         source.start(startTimeCtx, offset);
@@ -328,7 +344,8 @@ class AudioEngine {
     if (this.tickerInterval) clearInterval(this.tickerInterval);
     this.tickerInterval = setInterval(() => {
       if (this.isPlaying && this.ctx) {
-        this.currentTime = this.ctx.currentTime - this.startTime;
+        const elapsedReal = this.ctx.currentTime - this.playStartCtxTime;
+        this.currentTime = this.baseSongTime + elapsedReal * this.playbackRate;
         if (this.onTimeUpdateCallback) {
           this.onTimeUpdateCallback(this.currentTime);
         }
@@ -338,6 +355,8 @@ class AudioEngine {
 
   public pause() {
     if (!this.isPlaying) return;
+
+    this.currentTime = this.computeLiveTime();
 
     if (this.audio) {
       this.audio.pause();
@@ -365,6 +384,7 @@ class AudioEngine {
     }
     
     this.currentTime = Math.max(0, seconds);
+    this.baseSongTime = this.currentTime;
     
     if (this.audio) {
       this.audio.currentTime = this.currentTime;
@@ -388,8 +408,94 @@ class AudioEngine {
   }
 
   public setPlaybackRate(rate: number) {
+    const clamped = Math.max(0.25, Math.min(2.0, rate));
+    if (this.isPlaying && this.ctx) {
+      const elapsedReal = this.ctx.currentTime - this.playStartCtxTime;
+      this.baseSongTime = this.baseSongTime + elapsedReal * this.playbackRate;
+      this.playStartCtxTime = this.ctx.currentTime;
+      this.currentTime = this.baseSongTime;
+    }
+
+    this.playbackRate = clamped;
+
     if (this.audio) {
-      this.audio.playbackRate = rate;
+      this.audio.playbackRate = clamped;
+    }
+
+    if (this.ctx) {
+      const now = this.ctx.currentTime;
+      Object.values(this.stems).forEach((stem) => {
+        if (stem && stem.source) {
+          stem.source.playbackRate.setValueAtTime(clamped, now);
+        }
+      });
+    }
+  }
+
+  public getPlaybackRate(): number {
+    return this.playbackRate;
+  }
+
+  public playMetronomeTick(isDownbeat: boolean = false) {
+    this.initContext();
+    if (!this.ctx) return;
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(isDownbeat ? 1320 : 880, now);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(isDownbeat ? 0.25 : 0.15, now + 0.002);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.055);
+  }
+
+  public playNoteClap() {
+    this.initContext();
+    if (!this.ctx) return;
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+
+    const now = this.ctx.currentTime;
+
+    // Crisp percussive woodblock / clap transient
+    const osc = this.ctx.createOscillator();
+    const oscGain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1600, now);
+    osc.frequency.exponentialRampToValueAtTime(520, now + 0.028);
+    oscGain.gain.setValueAtTime(0.0001, now);
+    oscGain.gain.linearRampToValueAtTime(0.18, now + 0.002);
+    oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.035);
+    osc.connect(oscGain);
+    oscGain.connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.04);
+
+    if (this.clapNoiseBuffer) {
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = this.clapNoiseBuffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'highpass';
+      filter.frequency.value = 1800;
+      const noiseGain = this.ctx.createGain();
+      noiseGain.gain.setValueAtTime(0.16, now);
+      noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.035);
+
+      noise.connect(filter);
+      filter.connect(noiseGain);
+      noiseGain.connect(this.ctx.destination);
+      noise.start(now);
     }
   }
 
@@ -409,8 +515,19 @@ class AudioEngine {
     return maxDur;
   }
   
-  public getCurrentTime(): number {
+  private computeLiveTime(): number {
+    if (this.isPlaying && this.ctx && this.ctx.state === 'running') {
+      const elapsedReal = Math.max(0, this.ctx.currentTime - this.playStartCtxTime);
+      return Math.max(0, this.baseSongTime + elapsedReal * this.playbackRate);
+    }
+    if (this.isPlaying && this.audio) {
+      return Math.max(0, this.audio.currentTime);
+    }
     return this.currentTime;
+  }
+
+  public getCurrentTime(): number {
+    return this.computeLiveTime();
   }
 
   private stopSource(source: AudioBufferSourceNode) {

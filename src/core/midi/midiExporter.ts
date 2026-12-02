@@ -1,13 +1,14 @@
 import { writeMidi, MidiData, MidiEvent } from 'midi-file';
 import { Note } from '../../store/useChartStore';
-import { BPMChange } from '../utils/timeUtils';
+import { BPMChange, TimeSignatureChange, normalizeTimeSignatures } from '../utils/timeUtils';
 import type { ChartMetadata } from '../chartExporter';
 
 export const exportToMidiFile = (
   notesList: Note[],
   bpmsList: BPMChange[],
   activeMeta: Pick<ChartMetadata, 'name'>,
-  resolution: number = 192
+  resolution: number = 192,
+  timeSignatures?: TimeSignatureChange[]
 ): Uint8Array => {
   // 1. Create base MIDI structure
   const midiData: MidiData = {
@@ -36,16 +37,26 @@ export const exportToMidiFile = (
   };
 
   // Track 0: Sync and Events
+  const tsList = normalizeTimeSignatures(timeSignatures);
   const syncEvents: { tick: number; event: Omit<MidiEvent, 'deltaTime'> }[] = [
     {
       tick: 0,
       event: { type: 'trackName', text: activeMeta.name }
-    },
-    {
-      tick: 0,
-      event: { type: 'timeSignature', numerator: 4, denominator: 4, metronome: 24, thirtyseconds: 8 }
     }
   ];
+
+  tsList.forEach((ts) => {
+    syncEvents.push({
+      tick: ts.tick,
+      event: {
+        type: 'timeSignature',
+        numerator: ts.numerator,
+        denominator: ts.denominator,
+        metronome: 24,
+        thirtyseconds: 8,
+      },
+    });
+  });
 
   bpmsList.forEach(b => {
     syncEvents.push({

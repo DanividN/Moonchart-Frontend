@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useChartStore } from '../useChartStore';
+import { audioEngine } from '../../core/audio/audioEngine';
 
 vi.mock('../../core/audio/audioEngine', () => ({
   audioEngine: {
@@ -10,6 +11,7 @@ vi.mock('../../core/audio/audioEngine', () => ({
     getDuration: vi.fn(() => 0),
     getIsPlaying: vi.fn(() => false),
     setStemVolume: vi.fn(),
+    setPlaybackRate: vi.fn(),
     setFile: vi.fn(),
   },
 }));
@@ -160,6 +162,34 @@ describe('useChartStore', () => {
       useChartStore.getState().undo();
       expect(useChartStore.getState().notes).toHaveLength(1);
     });
+
+    it('supports dismissAISuggestion, clearSuggestions, confidence filtering, and master asset caching', () => {
+      const dummyFile = new File(['abc'], 'song.wav', { type: 'audio/wav' });
+      useChartStore.getState().setMasterAsset(dummyFile, 'asset-123');
+      expect(useChartStore.getState().masterAssetId).toBe('asset-123');
+
+      useChartStore.setState({
+        notes: [],
+        aiSuggestions: [
+          { id: 's1', tick: 0, lane: 0, confidence: 0.92, reason: 'Strong' },
+          { id: 's2', tick: 192, lane: 1, confidence: 0.62, reason: 'Weak' },
+          { id: 's3', tick: 384, lane: 2, confidence: 0.85, reason: 'Medium' },
+        ],
+      });
+
+      useChartStore.getState().dismissAISuggestion('s3');
+      expect(useChartStore.getState().aiSuggestions).toHaveLength(2);
+
+      // Accept only >= 0.8 -> s1 accepted, s2 remains
+      useChartStore.getState().acceptAllSuggestions(0.8);
+      expect(useChartStore.getState().notes).toHaveLength(1);
+      expect(useChartStore.getState().notes[0].tick).toBe(0);
+      expect(useChartStore.getState().aiSuggestions).toHaveLength(1);
+      expect(useChartStore.getState().aiSuggestions[0].id).toBe('s2');
+
+      useChartStore.getState().clearSuggestions();
+      expect(useChartStore.getState().aiSuggestions).toHaveLength(0);
+    });
   });
 
   describe('importChartData', () => {
@@ -189,6 +219,81 @@ describe('useChartStore', () => {
       expect(state.activeDifficulty).toBe('hard');
       expect(state.lyricsText).toBe('uno dos');
       expect(state.notes).toHaveLength(1);
+    });
+  });
+
+  describe('playbackSpeed, metronome, clap, and unsaved tracking', () => {
+    it('clamps playbackSpeed to [0.5, 1.5] and syncs audioEngine', () => {
+      useChartStore.getState().setPlaybackSpeed(0.2);
+      expect(useChartStore.getState().playbackSpeed).toBe(0.5);
+      expect(audioEngine.setPlaybackRate).toHaveBeenCalledWith(0.5);
+
+      useChartStore.getState().setPlaybackSpeed(2.0);
+      expect(useChartStore.getState().playbackSpeed).toBe(1.5);
+      expect(audioEngine.setPlaybackRate).toHaveBeenCalledWith(1.5);
+    });
+
+    it('toggles metronome/clap and tracks hasUnsavedChanges across edits and markSaved', () => {
+      useChartStore.setState({
+        metronomeEnabled: false,
+        clapEnabled: false,
+        hasUnsavedChanges: false,
+      });
+
+      useChartStore.getState().toggleMetronome();
+      useChartStore.getState().toggleClap();
+      expect(useChartStore.getState().metronomeEnabled).toBe(true);
+      expect(useChartStore.getState().clapEnabled).toBe(true);
+
+      useChartStore.getState().addNote({ tick: 0, lane: 0, duration: 0 });
+      expect(useChartStore.getState().hasUnsavedChanges).toBe(true);
+
+      useChartStore.getState().markSaved(9999);
+      expect(useChartStore.getState().hasUnsavedChanges).toBe(false);
+      expect(useChartStore.getState().lastSavedAt).toBe(9999);
+    });
+  });
+
+  describe('auth and cloud project state', () => {
+    it('updates authUser, activeCloudProject, and modal visibility', () => {
+      const store = useChartStore.getState();
+      store.setAuthUser({ id: 'u-1', email: 'chart@example.com', is_active: true, role: 'user' });
+      store.setActiveCloudProject('proj-42', 'Master of Puppets');
+      store.setAuthModalOpen(true);
+
+      const state = useChartStore.getState();
+      expect(state.authUser?.email).toBe('chart@example.com');
+      expect(state.activeCloudProjectId).toBe('proj-42');
+      expect(state.activeCloudProjectTitle).toBe('Master of Puppets');
+      expect(state.isAuthModalOpen).toBe(true);
+
+      store.setActiveCloudProject(null, null);
+      store.setAuthUser(null);
+      store.setAuthModalOpen(false);
+      expect(useChartStore.getState().activeCloudProjectId).toBeNull();
+      expect(useChartStore.getState().authUser).toBeNull();
+    });
+
+    it('manages timeSignatures and persists them across exportProject/loadProject', () => {
+      const store = useChartStore.getState();
+      store.addTimeSignatureChange(0, 3, 4);
+      store.addTimeSignatureChange(1152, 6, 8);
+      expect(useChartStore.getState().timeSignatures).toEqual([
+        { tick: 0, numerator: 3, denominator: 4 },
+        { tick: 1152, numerator: 6, denominator: 8 },
+      ]);
+
+      // Cannot delete initial tick 0 TS
+      store.removeTimeSignatureChange(0);
+      expect(useChartStore.getState().timeSignatures).toHaveLength(2);
+
+      const exported = useChartStore.getState().exportProject();
+      useChartStore.setState({ timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }] });
+      expect(useChartStore.getState().loadProject(exported)).toBe(true);
+      expect(useChartStore.getState().timeSignatures).toEqual([
+        { tick: 0, numerator: 3, denominator: 4 },
+        { tick: 1152, numerator: 6, denominator: 8 },
+      ]);
     });
   });
 });

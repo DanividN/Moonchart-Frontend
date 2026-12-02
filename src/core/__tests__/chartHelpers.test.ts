@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  copyNotesSelection,
   findNoteAtCanvasPoint,
   isNoteInsideStarPower,
   moveSelectedNotesSafely,
+  pasteNotesAtTick,
+  quantizeSelectedNotes,
 } from '../chartHelpers';
 import type { Note } from '../../store/useChartStore';
 
@@ -117,6 +120,43 @@ describe('chartHelpers', () => {
         getCanvasX,
       });
       expect(hitKick?.id).toBe('k1');
+    });
+  });
+
+  describe('copyNotesSelection, pasteNotesAtTick, and quantizeSelectedNotes', () => {
+    it('copies selected notes relative to base tick and pastes cleanly at target tick', () => {
+      const n1 = makeNote({ id: 'a1', tick: 192, lane: 0, duration: 96 });
+      const n2 = makeNote({ id: 'a2', tick: 384, lane: 2, duration: 0, type: 'hopo' });
+      const existingAtTarget = makeNote({ id: 'ex1', tick: 768, lane: 7, type: 'open' });
+
+      const copied = copyNotesSelection([n1, n2], new Set(['a1', 'a2']));
+      expect(copied).toHaveLength(2);
+      expect(copied[0].tickOffset).toBe(0);
+      expect(copied[1].tickOffset).toBe(192);
+
+      const { nextNotes, pastedIds } = pasteNotesAtTick({
+        clipboard: copied,
+        targetTick: 768,
+        existingNotes: [n1, n2, existingAtTarget],
+        activeInstrument: 'guitar',
+        activeDifficulty: 'expert',
+      });
+
+      expect(pastedIds).toHaveLength(2);
+      // Open note at tick 768 must be replaced by fretted note pasted at 768
+      expect(nextNotes.some((n) => n.id === 'ex1')).toBe(false);
+      expect(nextNotes.filter((n) => n.tick === 768)).toHaveLength(1);
+      expect(nextNotes.some((n) => n.tick === 960 && n.lane === 2 && n.type === 'hopo')).toBe(true);
+    });
+
+    it('quantizes selected notes to step grid and deduplicates collisions', () => {
+      const off1 = makeNote({ id: 'q1', tick: 198, lane: 1 });
+      const off2 = makeNote({ id: 'q2', tick: 185, lane: 1 });
+      const untouched = makeNote({ id: 'u1', tick: 505, lane: 3 });
+
+      const result = quantizeSelectedNotes([off1, off2, untouched], new Set(['q1', 'q2']), 48);
+      expect(result.filter((n) => n.tick === 192 && n.lane === 1)).toHaveLength(1);
+      expect(result.find((n) => n.id === 'u1')?.tick).toBe(505);
     });
   });
 });

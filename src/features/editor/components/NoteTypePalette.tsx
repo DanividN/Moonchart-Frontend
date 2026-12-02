@@ -1,5 +1,6 @@
 import React from 'react';
 import { useChartStore } from '../../../store/useChartStore';
+import { HoverTip } from './HoverTip';
 import { 
   Zap, Sparkles, Fingerprint, Drum, Footprints, Mic, Flame, Award, Minus
 } from 'lucide-react';
@@ -75,22 +76,24 @@ export const NoteTypePalette: React.FC = () => {
             (opt.id === 'strum' && (activeNoteType !== 'kick_pedal' && activeNoteType !== 'star_power' && activeNoteType !== 'solo'));
           
           return (
-            <div key={opt.id} className="flex flex-col items-center gap-0.5">
-              <button
-                onClick={() => setActiveNoteType(opt.id)}
-                className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all duration-200 active:scale-95 ${
-                  isActive 
-                    ? opt.activeColor 
-                    : 'bg-zinc-900 border border-dark-border text-dark-muted hover:text-dark-text hover:bg-zinc-800'
-                }`}
-                title={`${opt.label}: ${opt.desc}`}
-              >
-                <Icon size={15} />
-              </button>
-              <span className={`text-[7px] font-bold uppercase tracking-wider ${isActive ? 'text-zinc-200' : 'text-dark-muted'}`}>
-                {opt.label}
-              </span>
-            </div>
+            <HoverTip key={opt.id} label={`${opt.label} — ${opt.desc}`} placement="right">
+              <div className="flex flex-col items-center gap-0.5">
+                <button
+                  onClick={() => setActiveNoteType(opt.id)}
+                  aria-label={opt.label}
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all duration-200 active:scale-95 cursor-pointer ${
+                    isActive 
+                      ? opt.activeColor 
+                      : 'bg-zinc-900 border border-dark-border text-dark-muted hover:text-dark-text hover:bg-zinc-800'
+                  }`}
+                >
+                  <Icon size={15} />
+                </button>
+                <span className={`text-[7px] font-bold uppercase tracking-wider hidden xl:block ${isActive ? 'text-zinc-200' : 'text-dark-muted'}`}>
+                  {opt.label}
+                </span>
+              </div>
+            </HoverTip>
           );
         })}
       </div>
@@ -160,22 +163,24 @@ export const NoteTypePalette: React.FC = () => {
         const isActive = activeNoteType === opt.id;
         
         return (
-          <div key={opt.id} className="flex flex-col items-center gap-0.5">
-            <button
-              onClick={() => setActiveNoteType(opt.id)}
-              className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all duration-200 active:scale-95 ${
-                isActive 
-                  ? opt.activeColor 
-                  : 'bg-zinc-900 border border-dark-border text-dark-muted hover:text-dark-text hover:bg-zinc-800'
-              }`}
-              title={`${opt.label}: ${opt.desc}`}
-            >
-              <Icon size={15} />
-            </button>
-            <span className={`text-[7px] font-bold uppercase tracking-wider ${isActive ? 'text-zinc-200' : 'text-dark-muted'}`}>
-              {opt.label}
-            </span>
-          </div>
+          <HoverTip key={opt.id} label={`${opt.label} — ${opt.desc}`} placement="right">
+            <div className="flex flex-col items-center gap-0.5">
+              <button
+                onClick={() => setActiveNoteType(opt.id)}
+                aria-label={opt.label}
+                className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all duration-200 active:scale-95 cursor-pointer ${
+                  isActive 
+                    ? opt.activeColor 
+                    : 'bg-zinc-900 border border-dark-border text-dark-muted hover:text-dark-text hover:bg-zinc-800'
+                }`}
+              >
+                <Icon size={15} />
+              </button>
+              <span className={`text-[7px] font-bold uppercase tracking-wider hidden xl:block ${isActive ? 'text-zinc-200' : 'text-dark-muted'}`}>
+                {opt.label}
+              </span>
+            </div>
+          </HoverTip>
         );
       })}
     </div>

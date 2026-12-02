@@ -9,6 +9,7 @@
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:e2e": "vitest run src/core/__tests__/e2eWorkflow.test.ts",
     "test:watch": "vitest"
   },
   "dependencies": {

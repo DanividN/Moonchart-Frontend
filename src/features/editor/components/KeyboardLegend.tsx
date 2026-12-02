@@ -6,14 +6,14 @@ export const KeyboardLegend: React.FC = () => {
 
   const keybindings = [
     { keys: ['Espacio'], action: 'Reproducir / Pausar' },
-    { keys: ['1', '2', '3', '4', '5'], action: 'Seleccionar Notas Verde, Roja, Amarilla, Azul, Naranja' },
-    { keys: ['Ctrl', 'Z'], action: 'Deshacer Cambio' },
-    { keys: ['Ctrl', 'Y'], action: 'Rehacer Cambio' },
-    { keys: ['Q'], action: 'Herramienta de Selección' },
-    { keys: ['W'], action: 'Herramienta de Lápiz (Dibujar)' },
-    { keys: ['E'], action: 'Herramienta de Borrador' },
-    { keys: ['Rueda de Ratón'], action: 'Navegar hacia arriba/abajo en el Timeline' },
-    { keys: ['Shift', 'Rueda'], action: 'Zoom horizontal en el Timeline' },
+    { keys: ['0', '1-5'], action: 'Insertar Open (0) o carriles Verde–Naranja (1-5)' },
+    { keys: ['Q', 'W', 'E'], action: 'Herramientas: Selección, Lápiz, Borrador' },
+    { keys: ['Ctrl', 'A'], action: 'Seleccionar todas las notas visibles' },
+    { keys: ['Ctrl', 'C / X / V'], action: 'Copiar, Cortar y Pegar selección' },
+    { keys: ['K'], action: 'Cuantizar selección al grid actual' },
+    { keys: ['↑ / ↓'], action: 'Avanzar / Retroceder por grid (+Shift mueve selección)' },
+    { keys: ['Ctrl', 'Z / Y'], action: 'Deshacer / Rehacer cambios' },
+    { keys: ['Rueda / Shift'], action: 'Scroll en Timeline / Zoom horizontal' },
   ];
 
   return (

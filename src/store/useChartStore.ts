@@ -1,8 +1,15 @@
 import { create } from 'zustand';
 import { audioEngine } from '../core/audio/audioEngine';
+import type { AuthUser } from '../core/api';
 import type { ParsedChartData } from '../core/chartImporter';
 import type { ParseResult } from '../core/parser/chartParser';
-import { BPMChange, tickToSeconds, normalizeBPMs } from '../core/utils/timeUtils';
+import {
+  BPMChange,
+  TimeSignatureChange,
+  tickToSeconds,
+  normalizeBPMs,
+  normalizeTimeSignatures,
+} from '../core/utils/timeUtils';
 
 export interface Note {
   id: string;
@@ -24,8 +31,10 @@ export interface AISuggestion {
   confidence: number;
   reason: string;
   duration?: number;
-  type?: 'strum' | 'hopo' | 'tap' | 'kick_pedal' | 'star_power' | 'solo';
+  type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'star_power' | 'solo';
   lyric?: string;
+  phraseStart?: boolean;
+  phraseEnd?: boolean;
 }
 
 export interface ValidationWarning {
@@ -40,6 +49,7 @@ interface ChartState {
   notes: Note[];
   bpm: number;
   bpms: BPMChange[];
+  timeSignatures: TimeSignatureChange[];
   ticksPerBeat: number; // Defaults to 192 ticks per beat
   songName: string;
   audioFile: File | null;
@@ -65,6 +75,10 @@ interface ChartState {
 
   // --- Audio Parameters ---
   playbackSpeed: number; // 0.5 to 1.5
+  metronomeEnabled: boolean;
+  clapEnabled: boolean;
+  hasUnsavedChanges: boolean;
+  lastSavedAt: number | null;
   songVolume: number;
   guitarVolume: number;
   bassVolume: number;
@@ -74,6 +88,12 @@ interface ChartState {
   isStemsLoaded: boolean;
   processingJobId: string | null;
   processingStatus: 'idle' | 'processing' | 'completed' | 'failed';
+  masterAssetId: string | null;
+  masterAssetFile: File | null;
+  authUser: AuthUser | null;
+  activeCloudProjectId: string | null;
+  activeCloudProjectTitle: string | null;
+  isAuthModalOpen: boolean;
 
   metadata: {
     name: string;
@@ -101,6 +121,10 @@ interface ChartState {
 
   // --- Actions ---
   togglePlay: () => void;
+  setPlaybackSpeed: (speed: number) => void;
+  toggleMetronome: () => void;
+  toggleClap: () => void;
+  markSaved: (timestamp?: number) => void;
   setBpm: (bpm: number) => void;
   setCurrentTick: (tick: number) => void;
   setZoomX: (val: number) => void;
@@ -118,6 +142,9 @@ interface ChartState {
   addBPMChange: (tick: number, bpm: number) => void;
   removeBPMChange: (tick: number) => void;
   updateBPMChange: (tick: number, bpm: number) => void;
+  addTimeSignatureChange: (tick: number, numerator: number, denominator: number) => void;
+  removeTimeSignatureChange: (tick: number) => void;
+  setBaseTimeSignature: (numerator: number, denominator: number) => void;
   updateNoteDuration: (id: string, duration: number) => void;
   updateMetadata: (meta: Partial<ChartState['metadata']>) => void;
   setLyricsText: (text: string) => void;
@@ -144,11 +171,19 @@ interface ChartState {
 
   // AI Pipeline Actions
   setProcessingJob: (jobId: string | null, status: 'idle' | 'processing' | 'completed' | 'failed') => void;
+  setMasterAsset: (file: File, assetId: string) => void;
   setSuggestions: (suggestions: AISuggestion[]) => void;
   setWarnings: (warnings: ValidationWarning[]) => void;
   acceptAISuggestion: (id: string) => void;
-  acceptAllSuggestions: () => void;
+  dismissAISuggestion: (id: string) => void;
+  clearSuggestions: () => void;
+  acceptAllSuggestions: (minConfidence?: number) => void;
   
+  // Cloud & Auth Actions
+  setAuthUser: (user: AuthUser | null) => void;
+  setActiveCloudProject: (id: string | null, title?: string | null) => void;
+  setAuthModalOpen: (open: boolean) => void;
+
   // Project Save/Load
   exportProject: () => string;
   loadProject: (jsonStr: string) => boolean;
@@ -159,6 +194,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
   notes: [],
   bpm: 120,
   bpms: [{ tick: 0, bpm: 120 }],
+  timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
   ticksPerBeat: 192,
   songName: 'demo_song.wav',
   audioFile: null,
@@ -194,6 +230,10 @@ export const useChartStore = create<ChartState>((set, get) => ({
   
 
   playbackSpeed: 1.0,
+  metronomeEnabled: false,
+  clapEnabled: false,
+  hasUnsavedChanges: false,
+  lastSavedAt: null,
   songVolume: 0.8,
   guitarVolume: 0.8,
   bassVolume: 0.8,
@@ -203,6 +243,12 @@ export const useChartStore = create<ChartState>((set, get) => ({
   isStemsLoaded: false,
   processingJobId: null,
   processingStatus: 'idle',
+  masterAssetId: null,
+  masterAssetFile: null,
+  authUser: null,
+  activeCloudProjectId: null,
+  activeCloudProjectTitle: null,
+  isAuthModalOpen: false,
 
   aiSuggestions: [],
   validationWarnings: [],
@@ -211,6 +257,15 @@ export const useChartStore = create<ChartState>((set, get) => ({
   historyPast: [],
   historyFuture: [],
 
+  setPlaybackSpeed: (speed) => {
+    if (!Number.isFinite(speed)) return;
+    const clamped = Math.max(0.5, Math.min(1.5, Math.round(speed * 100) / 100));
+    audioEngine.setPlaybackRate(clamped);
+    set({ playbackSpeed: clamped });
+  },
+  toggleMetronome: () => set((state) => ({ metronomeEnabled: !state.metronomeEnabled })),
+  toggleClap: () => set((state) => ({ clapEnabled: !state.clapEnabled })),
+  markSaved: (timestamp = Date.now()) => set({ hasUnsavedChanges: false, lastSavedAt: timestamp }),
   setZoomX: (val) => set({ zoomX: Math.max(0.5, Math.min(2.5, val)) }),
   setZoomY: (val) => set({ zoomY: Math.max(0.2, Math.min(4.0, val)) }),
   setBpm: (val) => {
@@ -221,7 +276,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
         { tick: 0, bpm: clamped },
         ...state.bpms.filter((b) => b.tick !== 0),
       ]);
-      return { bpm: clamped, bpms: nextBpms };
+      return { bpm: clamped, bpms: nextBpms, hasUnsavedChanges: true };
     });
   },
   setQuantization: (val) => set({ quantization: val }),
@@ -242,31 +297,53 @@ export const useChartStore = create<ChartState>((set, get) => ({
     set((state) => ({ 
       audioFile: file, 
       songName: file ? file.name : 'demo_song.wav',
+      masterAssetId: null,
+      masterAssetFile: null,
       metadata: { ...state.metadata, name: cleanName }
     }));
     if (file) {
       audioEngine.setFile(file);
     }
   },
-  updateMetadata: (meta) => set((state) => ({ metadata: { ...state.metadata, ...meta } })),
+  updateMetadata: (meta) => set((state) => ({ metadata: { ...state.metadata, ...meta }, hasUnsavedChanges: true })),
   addBPMChange: (tick, bpm) => set((state) => {
     if (!Number.isFinite(bpm)) return state;
     const clampedBpm = Math.max(20, Math.min(400, Math.round(bpm * 10) / 10));
     const newBpms = state.bpms.filter(b => b.tick !== tick);
     newBpms.push({ tick: Math.max(0, tick), bpm: clampedBpm });
     const normalized = normalizeBPMs(newBpms);
-    return { bpms: normalized, bpm: normalized[0].bpm };
+    return { bpms: normalized, bpm: normalized[0].bpm, hasUnsavedChanges: true };
   }),
   removeBPMChange: (tick) => set((state) => {
     if (tick === 0) return state; // No eliminar el BPM inicial
     const nextBpms = state.bpms.filter(b => b.tick !== tick);
-    return { bpms: nextBpms, bpm: nextBpms[0]?.bpm ?? state.bpm };
+    return { bpms: nextBpms, bpm: nextBpms[0]?.bpm ?? state.bpm, hasUnsavedChanges: true };
   }),
   updateBPMChange: (tick, bpm) => set((state) => {
     if (!Number.isFinite(bpm)) return state;
     const clampedBpm = Math.max(20, Math.min(400, Math.round(bpm * 10) / 10));
     const nextBpms = state.bpms.map(b => b.tick === tick ? { ...b, bpm: clampedBpm } : b);
-    return { bpms: nextBpms, bpm: nextBpms[0]?.bpm ?? state.bpm };
+    return { bpms: nextBpms, bpm: nextBpms[0]?.bpm ?? state.bpm, hasUnsavedChanges: true };
+  }),
+  addTimeSignatureChange: (tick, numerator, denominator) => set((state) => {
+    const safeTick = Math.max(0, Math.round(tick));
+    const nextTS = normalizeTimeSignatures([
+      ...state.timeSignatures.filter((t) => t.tick !== safeTick),
+      { tick: safeTick, numerator, denominator },
+    ]);
+    return { timeSignatures: nextTS, hasUnsavedChanges: true };
+  }),
+  removeTimeSignatureChange: (tick) => set((state) => {
+    if (tick === 0) return state;
+    const nextTS = normalizeTimeSignatures(state.timeSignatures.filter((t) => t.tick !== tick));
+    return { timeSignatures: nextTS, hasUnsavedChanges: true };
+  }),
+  setBaseTimeSignature: (numerator, denominator) => set((state) => {
+    const nextTS = normalizeTimeSignatures([
+      { tick: 0, numerator, denominator },
+      ...state.timeSignatures.filter((t) => t.tick !== 0),
+    ]);
+    return { timeSignatures: nextTS, hasUnsavedChanges: true };
   }),
   setActiveNoteType: (type) => set({ activeNoteType: type }),
   setActiveSustainDuration: (dur) => set({ activeSustainDuration: dur }),
@@ -340,7 +417,8 @@ export const useChartStore = create<ChartState>((set, get) => ({
     const MAX_HISTORY = 100;
     set({
       historyPast: [...historyPast, cloned].slice(-MAX_HISTORY),
-      historyFuture: [] // Clear redo stack on new structural changes
+      historyFuture: [], // Clear redo stack on new structural changes
+      hasUnsavedChanges: true,
     });
   },
 
@@ -348,7 +426,8 @@ export const useChartStore = create<ChartState>((set, get) => ({
     const MAX_HISTORY = 100;
     set((state) => ({
       historyPast: [...state.historyPast, snapshot].slice(-MAX_HISTORY),
-      historyFuture: []
+      historyFuture: [],
+      hasUnsavedChanges: true,
     }));
   },
 
@@ -397,7 +476,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
   },
 
   loadNotes: (notes) => {
-    set({ notes, historyPast: [], historyFuture: [] });
+    set({ notes, historyPast: [], historyFuture: [], hasUnsavedChanges: false });
   },
 
   importChartData: (data) => {
@@ -427,10 +506,17 @@ export const useChartStore = create<ChartState>((set, get) => ({
         ? data.lyricsText
         : state.lyricsText;
 
+      const incomingTimeSignatures = normalizeTimeSignatures(
+        'timeSignatures' in data && Array.isArray(data.timeSignatures) && data.timeSignatures.length > 0
+          ? data.timeSignatures
+          : [{ tick: 0, numerator: 4, denominator: 4 }]
+      );
+
       return {
         notes: data.notes,
         bpm: clampedBpms[0].bpm,
         bpms: clampedBpms,
+        timeSignatures: incomingTimeSignatures,
         ticksPerBeat: incomingTicksPerBeat,
         metadata: { ...state.metadata, ...data.metadata },
         lyricsText: incomingLyrics,
@@ -440,6 +526,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
         aiSuggestions: [],
         historyPast: [],
         historyFuture: [],
+        hasUnsavedChanges: false,
       };
     });
   },
@@ -475,8 +562,14 @@ export const useChartStore = create<ChartState>((set, get) => ({
 
   // --- AI Actions ---
   setProcessingJob: (jobId, status) => set({ processingJobId: jobId, processingStatus: status }),
+  setMasterAsset: (file, assetId) => set({ masterAssetFile: file, masterAssetId: assetId }),
   setSuggestions: (suggestions) => set({ aiSuggestions: suggestions }),
   setWarnings: (warnings) => set({ validationWarnings: warnings }),
+  dismissAISuggestion: (id) =>
+    set((state) => ({
+      aiSuggestions: state.aiSuggestions.filter((s) => s.id !== id),
+    })),
+  clearSuggestions: () => set({ aiSuggestions: [] }),
   acceptAISuggestion: (id) => {
     const suggestion = get().aiSuggestions.find(s => s.id === id);
     if (!suggestion) return;
@@ -484,11 +577,13 @@ export const useChartStore = create<ChartState>((set, get) => ({
     let lyricText = undefined;
     if (get().activeInstrument === 'vocals') {
       const words = get().lyricsText.trim().split(/\s+/).filter(Boolean);
-      if (words.length > 0) {
+      if (suggestion.lyric && suggestion.lyric.trim()) {
+        lyricText = suggestion.lyric.trim();
+      } else if (words.length > 0) {
         const existingVocNotes = get().notes.filter(n => n.instrument === 'vocals' && n.difficulty === get().activeDifficulty);
         lyricText = words[existingVocNotes.length % words.length];
       } else {
-        lyricText = suggestion.lyric || 'la';
+        lyricText = 'la';
       }
     }
 
@@ -498,7 +593,9 @@ export const useChartStore = create<ChartState>((set, get) => ({
       lane: suggestion.lane,
       duration: suggestion.duration || 0,
       type: suggestion.type || (get().activeInstrument === 'drums' && suggestion.lane === 0 ? 'kick_pedal' : get().activeNoteType),
-      lyric: lyricText
+      lyric: lyricText,
+      phraseStart: suggestion.phraseStart,
+      phraseEnd: suggestion.phraseEnd,
     });
 
     // Remove from suggestions
@@ -506,9 +603,10 @@ export const useChartStore = create<ChartState>((set, get) => ({
       aiSuggestions: get().aiSuggestions.filter(s => s.id !== id)
     });
   },
-  acceptAllSuggestions: () => {
+  acceptAllSuggestions: (minConfidence = 0) => {
     const { aiSuggestions, activeDifficulty, activeInstrument, notes, lyricsText } = get();
-    if (aiSuggestions.length === 0) return;
+    const toAccept = aiSuggestions.filter((s) => s.confidence >= minConfidence);
+    if (toAccept.length === 0) return;
 
     // Push history once to support a single Undo operation!
     get().pushHistory();
@@ -516,16 +614,18 @@ export const useChartStore = create<ChartState>((set, get) => ({
     const noteType = activeInstrument === 'vocals' ? undefined : (activeInstrument === 'drums' ? 'strum' : get().activeNoteType);
     const words = activeInstrument === 'vocals' ? lyricsText.trim().split(/\s+/).filter(Boolean) : [];
 
-    const newNotes = aiSuggestions.map((sug, idx) => {
+    const newNotes = toAccept.map((sug, idx) => {
       const isKick = activeInstrument === 'drums' && sug.lane === 0;
       const type: Note['type'] = sug.type || (isKick ? 'kick_pedal' : (activeInstrument === 'drums' ? 'strum' : noteType));
       
       let lyricText = undefined;
       if (activeInstrument === 'vocals') {
-        if (words.length > 0) {
+        if (sug.lyric && sug.lyric.trim()) {
+          lyricText = sug.lyric.trim();
+        } else if (words.length > 0) {
           lyricText = words[idx % words.length];
         } else {
-          lyricText = sug.lyric || 'la';
+          lyricText = 'la';
         }
       }
 
@@ -537,39 +637,49 @@ export const useChartStore = create<ChartState>((set, get) => ({
         difficulty: activeDifficulty,
         instrument: activeInstrument,
         type,
-        lyric: lyricText
+        lyric: lyricText,
+        phraseStart: sug.phraseStart,
+        phraseEnd: sug.phraseEnd,
       };
     });
 
-    // Merge notes, filtering out duplicates
+    // Merge notes, filtering out duplicates and Open Note mutual exclusion
     const mergedNotes = [...notes];
 
     newNotes.forEach((newNote) => {
-      const hasDup = mergedNotes.some(n => 
-        n.tick === newNote.tick && 
-        n.lane === newNote.lane && 
-        n.difficulty === newNote.difficulty && 
-        n.instrument === newNote.instrument
+      const hasDup = mergedNotes.some(n =>
+        n.tick === newNote.tick &&
+        n.difficulty === newNote.difficulty &&
+        n.instrument === newNote.instrument &&
+        (n.lane === newNote.lane || n.lane === 7 || newNote.lane === 7)
       );
       if (!hasDup) {
         mergedNotes.push(newNote);
       }
     });
 
+    const acceptedIds = new Set(toAccept.map((s) => s.id));
     set({
       notes: mergedNotes,
-      aiSuggestions: [] // Clear recommendations
+      aiSuggestions: aiSuggestions.filter((s) => !acceptedIds.has(s.id))
     });
   },
+
+  // --- Cloud & Auth Actions ---
+  setAuthUser: (user) => set({ authUser: user }),
+  setActiveCloudProject: (id, title = null) =>
+    set({ activeCloudProjectId: id, activeCloudProjectTitle: title }),
+  setAuthModalOpen: (open) => set({ isAuthModalOpen: open }),
 
   // --- Project Save/Load ---
   exportProject: () => {
     const state = get();
     // We explicitly extract what we want to save
     const projectData = {
-      version: '1.1',
+      version: '1.2',
       notes: state.notes,
       bpms: state.bpms,
+      timeSignatures: state.timeSignatures,
       ticksPerBeat: state.ticksPerBeat,
       songName: state.songName,
       metadata: state.metadata,
@@ -596,11 +706,17 @@ export const useChartStore = create<ChartState>((set, get) => ({
           ? parsed.bpms
           : [{ tick: 0, bpm: parsed.bpm || 120 }]
       );
+      const loadedTimeSignatures = normalizeTimeSignatures(
+        Array.isArray(parsed.timeSignatures) && parsed.timeSignatures.length > 0
+          ? parsed.timeSignatures
+          : [{ tick: 0, numerator: 4, denominator: 4 }]
+      );
 
       set({
         notes: parsed.notes,
         bpm: loadedBpms[0].bpm,
         bpms: loadedBpms,
+        timeSignatures: loadedTimeSignatures,
         ticksPerBeat: parsed.ticksPerBeat || 192,
         songName: parsed.songName || 'demo_song.wav',
         metadata: parsed.metadata,
@@ -614,7 +730,8 @@ export const useChartStore = create<ChartState>((set, get) => ({
         historyPast: [],
         historyFuture: [],
         isPlaying: false,
-        currentTick: 0
+        currentTick: 0,
+        hasUnsavedChanges: false,
       });
       return true;
     } catch (err) {

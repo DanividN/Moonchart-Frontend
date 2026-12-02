@@ -1,11 +1,17 @@
 import type { ChartMetadata } from './chartExporter';
 import type { Note } from '../store/useChartStore';
-import { BPMChange, normalizeBPMs } from './utils/timeUtils';
+import {
+  BPMChange,
+  TimeSignatureChange,
+  normalizeBPMs,
+  normalizeTimeSignatures,
+} from './utils/timeUtils';
 
 export interface ParsedChartData {
   notes: Note[];
   bpm: number;
   bpms?: BPMChange[];
+  timeSignatures?: TimeSignatureChange[];
   ticksPerBeat: number;
   metadata: Partial<ChartMetadata>;
   lyricsText: string;
@@ -45,6 +51,7 @@ export function parseChartFile(content: string): ParsedChartData {
   let currentSection = '';
   let bpm = 120;
   const bpms: BPMChange[] = [];
+  const timeSignatures: TimeSignatureChange[] = [];
   let ticksPerBeat = 192;
   const metadata: Partial<ChartMetadata> = {};
   const notes: Note[] = [];
@@ -161,6 +168,13 @@ export function parseChartFile(content: string): ParsedChartData {
             bpms.push({ tick, bpm: roundedBpm });
           }
         }
+      } else if (parts[0] === 'TS' && parts[1]) {
+        const numerator = parseInt(parts[1], 10);
+        const denomExp = parts[2] !== undefined ? parseInt(parts[2], 10) : 2;
+        if (Number.isFinite(numerator) && numerator > 0) {
+          const denominator = Number.isFinite(denomExp) ? Math.pow(2, denomExp) : 4;
+          timeSignatures.push({ tick: Math.max(0, tick), numerator, denominator });
+        }
       }
       continue;
     }
@@ -267,11 +281,13 @@ export function parseChartFile(content: string): ParsedChartData {
   const normalizedBpms = normalizeBPMs(
     bpms.length > 0 ? bpms : [{ tick: 0, bpm }]
   );
+  const normalizedTimeSignatures = normalizeTimeSignatures(timeSignatures);
 
   return {
     notes,
     bpm: normalizedBpms[0].bpm,
     bpms: normalizedBpms,
+    timeSignatures: normalizedTimeSignatures,
     ticksPerBeat,
     metadata,
     lyricsText: lyricWords.join(' '),

@@ -152,3 +152,135 @@ export function findNoteAtCanvasPoint(params: {
     return Math.hypot(x - noteX, y - noteY) < tolerancePx;
   });
 }
+
+export interface ClipboardNote {
+  tickOffset: number;
+  lane: number;
+  duration: number;
+  type?: Note['type'];
+  lyric?: string;
+  phraseStart?: boolean;
+  phraseEnd?: boolean;
+}
+
+/**
+ * Copies selected notes into a normalized clipboard relative to the earliest selected tick.
+ */
+export function copyNotesSelection(allNotes: Note[], selectedIds: Set<string>): ClipboardNote[] {
+  if (selectedIds.size === 0) return [];
+  const selected = allNotes
+    .filter((n) => selectedIds.has(n.id))
+    .sort((a, b) => a.tick - b.tick || a.lane - b.lane);
+
+  if (selected.length === 0) return [];
+  const baseTick = selected[0].tick;
+
+  return selected.map((n) => ({
+    tickOffset: n.tick - baseTick,
+    lane: n.lane,
+    duration: n.duration,
+    type: n.type,
+    lyric: n.lyric,
+    phraseStart: n.phraseStart,
+    phraseEnd: n.phraseEnd,
+  }));
+}
+
+/**
+ * Pastes clipboard notes at `targetTick` into `activeInstrument` / `activeDifficulty`,
+ * avoiding exact `(tick, lane)` duplicates and preserving Open Note mutual exclusion.
+ */
+export function pasteNotesAtTick(params: {
+  clipboard: ClipboardNote[];
+  targetTick: number;
+  existingNotes: Note[];
+  activeInstrument: Note['instrument'];
+  activeDifficulty: Note['difficulty'];
+}): { nextNotes: Note[]; pastedIds: string[] } {
+  const { clipboard, targetTick, existingNotes, activeInstrument, activeDifficulty } = params;
+  if (clipboard.length === 0) {
+    return { nextNotes: existingNotes, pastedIds: [] };
+  }
+
+  let updated = [...existingNotes];
+  const pastedIds: string[] = [];
+  const nonce = Date.now().toString(36);
+
+  clipboard.forEach((item, idx) => {
+    const absTick = Math.max(0, Math.round(targetTick + item.tickOffset));
+    const lane = activeInstrument === 'vocals' ? 0 : item.lane;
+    const isPhrase = item.type === 'star_power' || item.type === 'solo';
+    const noteType =
+      activeInstrument === 'drums' && lane === 0 && !isPhrase
+        ? 'kick_pedal'
+        : lane === 7 && !isPhrase
+          ? 'open'
+          : item.type;
+
+    updated = updated.filter((n) => {
+      if (n.instrument !== activeInstrument || n.difficulty !== activeDifficulty || n.tick !== absTick) {
+        return true;
+      }
+      if (!isPhrase && lane === 7 && n.type !== 'star_power' && n.type !== 'solo') {
+        return false;
+      }
+      if (!isPhrase && n.lane === 7 && lane !== 7) {
+        return false;
+      }
+      if (n.lane === lane && (n.type === 'star_power' || n.type === 'solo') === isPhrase) {
+        return false;
+      }
+      return true;
+    });
+
+    const id = `paste-${nonce}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+    pastedIds.push(id);
+    updated.push({
+      id,
+      tick: absTick,
+      lane,
+      duration: item.duration,
+      instrument: activeInstrument,
+      difficulty: activeDifficulty,
+      type: noteType,
+      lyric: item.lyric,
+      phraseStart: item.phraseStart,
+      phraseEnd: item.phraseEnd,
+    });
+  });
+
+  updated.sort((a, b) => a.tick - b.tick || a.lane - b.lane);
+  return { nextNotes: updated, pastedIds };
+}
+
+/**
+ * Snaps selected notes' ticks to the nearest grid interval `stepTicks`, deduplicating collisions.
+ */
+export function quantizeSelectedNotes(
+  allNotes: Note[],
+  selectedIds: Set<string>,
+  stepTicks: number
+): Note[] {
+  if (selectedIds.size === 0 || !Number.isFinite(stepTicks) || stepTicks <= 0) {
+    return allNotes;
+  }
+
+  const seen = new Set<string>();
+  const result: Note[] = [];
+
+  const quantized = allNotes.map((n) => {
+    if (!selectedIds.has(n.id)) return n;
+    const snappedTick = Math.max(0, Math.round(n.tick / stepTicks) * stepTicks);
+    return { ...n, tick: snappedTick };
+  });
+
+  for (const n of quantized) {
+    const phraseFlag = n.type === 'star_power' || n.type === 'solo' ? n.type : 'note';
+    const key = `${n.instrument}-${n.difficulty}-${n.tick}-${n.lane}-${phraseFlag}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(n);
+  }
+
+  return result.sort((a, b) => a.tick - b.tick || a.lane - b.lane);
+}

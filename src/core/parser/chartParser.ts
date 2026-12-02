@@ -1,5 +1,10 @@
 import { Note } from '../../store/useChartStore';
-import { BPMChange, normalizeBPMs } from '../utils/timeUtils';
+import {
+  BPMChange,
+  TimeSignatureChange,
+  normalizeBPMs,
+  normalizeTimeSignatures,
+} from '../utils/timeUtils';
 
 export interface ParseResult {
   metadata: {
@@ -12,6 +17,7 @@ export interface ParseResult {
   };
   resolution: number;
   bpms: BPMChange[];
+  timeSignatures: TimeSignatureChange[];
   notes: Note[];
 }
 
@@ -27,6 +33,7 @@ export const parseChartFile = (content: string): ParseResult => {
     },
     resolution: 192,
     bpms: [],
+    timeSignatures: [],
     notes: []
   };
 
@@ -83,6 +90,18 @@ export const parseChartFile = (content: string): ParseResult => {
           existing.bpm = bpmVal;
         } else {
           result.bpms.push({ tick, bpm: bpmVal });
+        }
+      } else {
+        const tsMatch = line.match(/^(\d+)\s*=\s*TS\s+(\d+)(?:\s+(\d+))?$/);
+        if (tsMatch) {
+          const tick = parseInt(tsMatch[1], 10);
+          const numerator = parseInt(tsMatch[2], 10);
+          const exp = tsMatch[3] !== undefined ? parseInt(tsMatch[3], 10) : 2;
+          result.timeSignatures.push({
+            tick,
+            numerator,
+            denominator: Math.pow(2, exp),
+          });
         }
       }
     } else if (currentSection === 'Events') {
@@ -174,5 +193,6 @@ export const parseChartFile = (content: string): ParseResult => {
   }
 
   result.bpms = normalizeBPMs(result.bpms);
+  result.timeSignatures = normalizeTimeSignatures(result.timeSignatures);
   return result;
 };

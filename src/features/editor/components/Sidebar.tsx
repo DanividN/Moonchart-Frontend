@@ -6,8 +6,9 @@ import {
   Volume2, Activity, Trash2, Check, RefreshCw, Upload, Clock, X, Plus, Edit2
 } from 'lucide-react';
 import Swal from 'sweetalert2';
-import { APIClient } from '../../../core/api';
+import { APIClient, AuthenticationError } from '../../../core/api';
 import { audioEngine } from '../../../core/audio/audioEngine';
+import { autoFixChartIssues, validateChartPlayability } from '../../../core/chartValidator';
 import { parseTimestampedLyrics } from '../../../core/lyricsParser';
 
 export const Sidebar: React.FC = () => {
@@ -18,33 +19,85 @@ export const Sidebar: React.FC = () => {
     drumsVolume,
     vocalsVolume,
     backingVolume,
+    notes,
     audioFile,
     processingStatus,
     aiSuggestions,
     validationWarnings,
     activeInstrument,
+    activeDifficulty,
     setStemVolume,
     acceptAllSuggestions,
     acceptAISuggestion,
+    dismissAISuggestion,
+    clearSuggestions,
     clearNotes,
     lyricsText,
     setLyricsText,
     setProcessingJob,
+    setMasterAsset,
     setWarnings,
     loadStemFile,
     setSuggestions,
+    setBpm,
+    setCurrentTick,
     bpms,
+    timeSignatures,
     currentTick,
     addBPMChange,
-    removeBPMChange
+    removeBPMChange,
+    addTimeSignatureChange,
+    removeTimeSignatureChange,
+    pushHistory,
+    setAuthUser,
+    setAuthModalOpen
   } = useChartStore();
 
-  const filteredWarnings = validationWarnings;
+  const liveQaWarnings = React.useMemo(
+    () =>
+      validateChartPlayability({
+        notes,
+        activeInstrument,
+        activeDifficulty,
+      }),
+    [notes, activeInstrument, activeDifficulty]
+  );
+
+  const filteredWarnings = React.useMemo(
+    () => [...liveQaWarnings, ...validationWarnings],
+    [liveQaWarnings, validationWarnings]
+  );
+
+  const hasFixableQaIssues = React.useMemo(
+    () =>
+      liveQaWarnings.some(
+        (w) => w.id.startsWith('qa-overlap-') || w.id.startsWith('qa-empty-phrase-')
+      ),
+    [liveQaWarnings]
+  );
+
+  const handleAutoFixChart = () => {
+    pushHistory();
+    const fixed = autoFixChartIssues(notes, activeInstrument, activeDifficulty);
+    useChartStore.setState({ notes: fixed, hasUnsavedChanges: true });
+  };
 
   const [newBpmInput, setNewBpmInput] = React.useState('120');
+  const [newTsNum, setNewTsNum] = React.useState('4');
+  const [newTsDenom, setNewTsDenom] = React.useState('4');
 
   const [lyricsMode, setLyricsMode] = React.useState<'simple' | 'timestamped'>('simple');
   const [stemFile, setStemFile] = React.useState<File | null>(null);
+  const [aiSourceMode, setAiSourceMode] = React.useState<'stem' | 'demucs'>('stem');
+  const [aiGenre, setAiGenre] = React.useState<string>('auto');
+  const [aiSensitivity, setAiSensitivity] = React.useState<number>(60);
+  const [minConfidence, setMinConfidence] = React.useState<number>(0.55);
+  const [detectedBpm, setDetectedBpm] = React.useState<number | null>(null);
+
+  const visibleSuggestions = React.useMemo(
+    () => aiSuggestions.filter((s) => s.confidence >= minConfidence),
+    [aiSuggestions, minConfidence]
+  );
 
   // Clear the stem file if the active instrument changes
   React.useEffect(() => {
@@ -197,8 +250,27 @@ export const Sidebar: React.FC = () => {
       return;
     }
 
-    const { audioFile } = useChartStore.getState();
-    if (!audioFile) {
+    if (!APIClient.getAuthToken()) {
+      setAuthModalOpen(true);
+      Swal.fire({
+        title: 'Inicia Sesión Requerida',
+        text: 'Debes iniciar sesión o registrarte para usar el procesamiento de audio con IA.',
+        icon: 'info',
+        background: '#09090b',
+        color: '#f4f4f5',
+        confirmButtonColor: '#8b5cf6',
+      });
+      return;
+    }
+
+    const {
+      audioFile: currentAudioFile,
+      masterAssetId,
+      masterAssetFile,
+      activeDifficulty: targetDifficulty,
+      activeCloudProjectId,
+    } = useChartStore.getState();
+    if (!currentAudioFile) {
       Swal.fire({
         title: 'Falta Archivo Maestro',
         text: 'Por favor, selecciona y carga un archivo de audio MP3 o WAV en el encabezado primero.',
@@ -210,10 +282,11 @@ export const Sidebar: React.FC = () => {
       return;
     }
 
-    if (!stemFile && activeInstrument !== 'vocals') {
+    const useIsolatedStem = aiSourceMode === 'stem' && activeInstrument !== 'vocals';
+    if (useIsolatedStem && !stemFile) {
       Swal.fire({
         title: 'Falta Stem Aislado',
-        text: `Debes subir el archivo de pista aislada (Stem) para la ${activeInstrument === 'drums' ? 'batería' : activeInstrument === 'bass' ? 'bajo' : 'guitarra'} antes de continuar.`,
+        text: `Debes subir el stem aislado para ${activeInstrument === 'drums' ? 'batería' : activeInstrument === 'bass' ? 'bajo' : 'guitarra'} o cambiar al modo "Auto Demucs".`,
         icon: 'warning',
         background: '#09090b',
         color: '#f4f4f5',
@@ -223,25 +296,52 @@ export const Sidebar: React.FC = () => {
     }
 
     setProcessingJob('api-job', 'processing');
-    
-    // The backend now generates notes. We just provide a minimal fallback for development if needed.
-    const makeSuggestionsFallback = () => {
-      return [];
-    };
+    setDetectedBpm(null);
 
     try {
-      // 1. Upload Audio File Asset to FastAPI directly (Master track)
-      await APIClient.uploadAudio(audioFile);
+      const cloudProjectId = activeCloudProjectId ?? undefined;
 
-      // 1.5 Upload Stem File (Target instrument track)
-      if (stemFile && activeInstrument !== 'vocals') {
-        await APIClient.uploadStem(stemFile);
+      // 1. Upload Master Audio only if not already cached for this File instance
+      let resolvedMasterId = masterAssetFile === currentAudioFile ? masterAssetId : null;
+      if (!resolvedMasterId) {
+        const masterAsset = await APIClient.uploadAudio(currentAudioFile, cloudProjectId);
+        resolvedMasterId = masterAsset.id;
+        setMasterAsset(currentAudioFile, resolvedMasterId);
       }
 
-      // 2. Trigger Celery audio separator and midi analyzer
-      const { bpms } = useChartStore.getState();
-      const initialBpm = bpms[0].bpm;
-      const jobResponse = await APIClient.triggerAnalysis(activeInstrument, initialBpm, true); // true = bypass demucs
+      // 1.5 Upload Stem File if using isolated stem mode
+      let resolvedStemId: string | null = null;
+      if (useIsolatedStem && stemFile) {
+        const stemAsset = await APIClient.uploadStem(stemFile, cloudProjectId);
+        resolvedStemId = stemAsset.id;
+      }
+
+      // 2. Trigger Celery audio separator / Neural & DSP analyzer
+      const {
+        bpms: activeBpms,
+        timeSignatures: activeTS,
+        ticksPerBeat,
+        quantization: activeQuant,
+        metadata: activeMetadata,
+      } = useChartStore.getState();
+      const initialBpm = activeBpms[0]?.bpm ?? 120;
+      const jobResponse = await APIClient.triggerAnalysis({
+        instrument: activeInstrument,
+        bpm: initialBpm,
+        bpms: activeBpms,
+        timeSignatures: activeTS,
+        audioOffset: activeMetadata.offset ?? 0,
+        quantization: activeQuant,
+        ticksPerBeat,
+        difficulty: targetDifficulty,
+        genre: aiGenre,
+        sensitivity: aiSensitivity,
+        isIsolatedStem: useIsolatedStem,
+        useNeuralModel: true,
+        masterAssetId: resolvedMasterId,
+        stemAssetId: resolvedStemId,
+        projectId: cloudProjectId,
+      });
       const jobId = jobResponse.id;
 
       // 3. Poll Job status
@@ -250,22 +350,35 @@ export const Sidebar: React.FC = () => {
       // Load separated audio stems from backend dynamically!
       await audioEngine.loadStemsFromBackend(jobId);
 
-      // 6. Complete and update state store
+      // 4. Complete and update state store
       setProcessingJob(jobId, 'completed');
-      
-      const generatedNotes = job.result_data?.notes || makeSuggestionsFallback();
+
+      const generatedNotes = job.result_data?.notes || [];
       setSuggestions(generatedNotes);
-      setWarnings([
-        { id: 'w-ai-1', tick: 192 * 5, message: 'Detección Rítmica: Patrón de redoble sugerido para Batería.', severity: 'info' },
-        { id: 'w-ai-2', tick: 192 * 12, message: 'Sugerencia de marca: Cambio de sección a Solo 1.', severity: 'info' }
-      ]);
+      setWarnings(job.result_data?.warnings || []);
+      if (typeof job.result_data?.detected_bpm === 'number') {
+        setDetectedBpm(job.result_data.detected_bpm);
+      }
     } catch (err) {
       console.warn("Connection to FastAPI failed.", err);
-      // Clean error state so user knows it failed
       setProcessingJob('api-job', 'failed');
+      if (err instanceof AuthenticationError) {
+        setAuthUser(null);
+        setAuthModalOpen(true);
+        Swal.fire({
+          title: 'Sesión Expirada',
+          text: err.message,
+          icon: 'warning',
+          background: '#09090b',
+          color: '#f4f4f5',
+          confirmButtonColor: '#8b5cf6',
+        });
+        return;
+      }
+      const errorMsg = err instanceof Error ? err.message : 'Fallo la conexión con el Backend de IA.';
       Swal.fire({
         title: 'Error de Servidor',
-        text: 'Fallo la conexión con el Backend de IA o la autenticación. Revisa que FastAPI esté corriendo (uvicorn app.main:app) y que no haya errores de CORS.',
+        text: `${errorMsg} Revisa que FastAPI y Celery estén corriendo y que el archivo sea válido.`,
         icon: 'error',
         background: '#09090b',
         color: '#f4f4f5',
@@ -330,11 +443,11 @@ export const Sidebar: React.FC = () => {
         </div>
       </div>
 
-      {/* 1.5. Tempo Map (BPMs) */}
-      <div className="p-4 border-b border-dark-border">
+      {/* 1.5. Tempo Map (BPMs) & Compás (Time Signatures) */}
+      <div className="p-4 border-b border-dark-border shrink-0">
         <div className="flex items-center gap-2 mb-3 text-zinc-300 font-semibold text-xs tracking-wider uppercase">
           <Clock size={14} className="text-emerald-500" />
-          <span>Mapa de Tempo (BPMs)</span>
+          <span>Mapa de Tempo (BPMs) y Compás</span>
         </div>
 
         <div className="space-y-2 mb-3">
@@ -353,7 +466,7 @@ export const Sidebar: React.FC = () => {
                   addBPMChange(currentTick, val);
                 }
               }}
-              className="bg-emerald-600 hover:bg-emerald-500 text-white p-1.5 rounded transition-colors"
+              className="bg-emerald-600 hover:bg-emerald-500 text-white p-1.5 rounded transition-colors cursor-pointer"
               title="Añadir BPM en el Tick actual"
             >
               <Plus size={14} />
@@ -446,10 +559,126 @@ export const Sidebar: React.FC = () => {
             )});
           })()}
         </div>
+
+        {/* Compas / Time Signatures Subsection */}
+        <div className="mt-3 pt-3 border-t border-dark-border/60 space-y-2">
+          <div className="flex items-center justify-between text-[10px]">
+            <span className="font-bold text-cyan-400 uppercase tracking-wider">Compás (Time Signature)</span>
+            <div className="flex items-center gap-1">
+              {[
+                { label: '4/4', n: 4, d: 4 },
+                { label: '3/4', n: 3, d: 4 },
+                { label: '6/8', n: 6, d: 8 },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    setNewTsNum(String(preset.n));
+                    setNewTsDenom(String(preset.d));
+                    addTimeSignatureChange(currentTick, preset.n, preset.d);
+                  }}
+                  title={`Aplicar compás ${preset.label} en tick ${currentTick}`}
+                  className="px-1.5 py-0.5 rounded bg-zinc-900 hover:bg-cyan-950/60 border border-dark-border hover:border-cyan-600/50 text-[9px] font-mono font-bold text-zinc-300 hover:text-cyan-300 transition-colors cursor-pointer"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <input
+              type="number"
+              min={1}
+              max={32}
+              aria-label="Numerador del compás"
+              value={newTsNum}
+              onChange={(e) => setNewTsNum(e.target.value)}
+              className="w-14 bg-zinc-950 border border-dark-border text-xs font-mono text-center rounded px-1.5 py-1 focus:border-cyan-500 outline-none text-zinc-200"
+            />
+            <span className="text-zinc-500 font-bold text-xs">/</span>
+            <select
+              aria-label="Denominador del compás"
+              value={newTsDenom}
+              onChange={(e) => setNewTsDenom(e.target.value)}
+              className="bg-zinc-950 border border-dark-border text-xs font-mono rounded px-2 py-1 focus:border-cyan-500 outline-none text-zinc-200 cursor-pointer flex-grow"
+            >
+              <option value="2">2 (Blanca)</option>
+              <option value="4">4 (Negra)</option>
+              <option value="8">8 (Corchea)</option>
+              <option value="16">16 (Semicorchea)</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => {
+                const n = parseInt(newTsNum, 10);
+                const d = parseInt(newTsDenom, 10);
+                if (Number.isFinite(n) && n >= 1 && Number.isFinite(d)) {
+                  addTimeSignatureChange(currentTick, n, d);
+                }
+              }}
+              className="bg-cyan-600 hover:bg-cyan-500 text-white p-1.5 rounded transition-colors cursor-pointer shrink-0"
+              title={`Añadir compás en Tick ${currentTick}`}
+            >
+              <Plus size={14} />
+            </button>
+          </div>
+
+          <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
+            {(() => {
+              let activeTsTick = timeSignatures[0]?.tick || 0;
+              for (let i = 1; i < timeSignatures.length; i++) {
+                if (currentTick >= timeSignatures[i].tick) {
+                  activeTsTick = timeSignatures[i].tick;
+                } else {
+                  break;
+                }
+              }
+              return timeSignatures.map((tsItem) => {
+                const isActive = activeTsTick === tsItem.tick;
+                return (
+                  <div
+                    key={tsItem.tick}
+                    onClick={() => useChartStore.setState({ currentTick: tsItem.tick })}
+                    title="Clic para saltar a este cambio de compás"
+                    className={`flex items-center justify-between border rounded px-2 py-1 text-xs cursor-pointer transition-colors ${
+                      isActive
+                        ? 'bg-cyan-950/35 border-cyan-500/50 text-white'
+                        : 'bg-zinc-900 border-dark-border hover:bg-zinc-800'
+                    }`}
+                  >
+                    <span className={`font-mono text-[10px] ${isActive ? 'text-cyan-300' : 'text-zinc-400'}`}>
+                      Tick {tsItem.tick}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className={`font-mono font-bold ${isActive ? 'text-cyan-300' : 'text-cyan-400/80'}`}>
+                        {tsItem.numerator}/{tsItem.denominator}
+                      </span>
+                      {tsItem.tick > 0 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            removeTimeSignatureChange(tsItem.tick);
+                          }}
+                          className="text-red-400 hover:text-red-300 p-0.5 rounded hover:bg-red-400/20"
+                          title="Eliminar cambio de compás"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        </div>
       </div>
 
       {/* 2. AI Copilot Intelligence Center */}
-      <div className="p-4 border-b border-dark-border flex-grow flex flex-col min-h-[300px]">
+      <div className="p-4 border-b border-dark-border shrink-0 flex flex-col">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2 text-zinc-300 font-semibold text-xs tracking-wider uppercase">
             <Cpu size={14} className="text-purple-500" />
@@ -523,6 +752,19 @@ export const Sidebar: React.FC = () => {
                   <Waves size={12} />
                   {processingStatus === 'processing' ? 'Analizando audio...' : 'Detectar Picos Vocales (DSP Offline)'}
                 </button>
+                <button
+                  type="button"
+                  onClick={handleTriggerAI}
+                  disabled={processingStatus === 'processing' || !audioFile}
+                  className={`w-full shrink-0 py-1.5 px-2 font-bold text-[10px] rounded border transition-all flex items-center justify-center gap-1.5 ${
+                    processingStatus === 'processing' || !audioFile
+                      ? 'bg-zinc-800 text-zinc-500 border-zinc-700/50 cursor-not-allowed'
+                      : 'bg-purple-600 hover:bg-purple-500 text-white border-purple-400/30 active:scale-[0.98] cursor-pointer'
+                  }`}
+                >
+                  <Sparkles size={12} />
+                  {processingStatus === 'processing' ? 'Transcribiendo con IA...' : 'Transcribir Voces con IA (Demucs + Whisper)'}
+                </button>
               </div>
             ) : (
               <div className="flex flex-col flex-grow gap-2">
@@ -548,20 +790,96 @@ export const Sidebar: React.FC = () => {
 
         {activeInstrument !== 'vocals' && (
           <>
-            <div className="mb-4 space-y-3 bg-zinc-900/50 p-3 rounded-lg border border-dark-border">
-              <div className="pt-2">
-                <span className="text-[10px] text-zinc-300 font-medium block mb-1">Cargar Stem de {activeInstrument === 'drums' ? 'Batería' : activeInstrument === 'bass' ? 'Bajo' : 'Guitarra'} (Obligatorio)</span>
-                <p className="text-[9px] text-dark-muted mb-2 leading-tight">Sube la pista aislada para evitar el separador de IA y obtener resultados limpios al instante.</p>
-                
-                <label className="block w-full py-2 px-3 rounded bg-zinc-950 border border-dark-border border-dashed hover:border-purple-500 hover:text-purple-400 text-[10px] font-bold text-zinc-400 text-center cursor-pointer transition-all">
-                  {stemFile ? `🎵 ${stemFile.name}` : '📁 Seleccionar Stem (.mp3 o .wav)'}
+            <div className="mb-3 space-y-3 bg-zinc-900/50 p-3 rounded-lg border border-dark-border">
+              {/* Source Mode Toggle: Isolated Stem vs Demucs */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">Fuente IA</span>
+                <div className="flex bg-zinc-950 p-0.5 rounded border border-dark-border">
+                  <button
+                    type="button"
+                    onClick={() => setAiSourceMode('stem')}
+                    className={`px-2 py-0.5 text-[9px] font-bold rounded transition-all cursor-pointer ${
+                      aiSourceMode === 'stem'
+                        ? 'bg-purple-600 text-white shadow'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Stem aislado
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiSourceMode('demucs')}
+                    className={`px-2 py-0.5 text-[9px] font-bold rounded transition-all cursor-pointer ${
+                      aiSourceMode === 'demucs'
+                        ? 'bg-purple-600 text-white shadow'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Auto Demucs
+                  </button>
+                </div>
+              </div>
+
+              {aiSourceMode === 'stem' ? (
+                <div>
+                  <span className="text-[10px] text-zinc-300 font-medium block mb-1">
+                    Stem de {activeInstrument === 'drums' ? 'Batería' : activeInstrument === 'bass' ? 'Bajo' : 'Guitarra'}
+                  </span>
+                  <p className="text-[9px] text-dark-muted mb-2 leading-tight">
+                    Sube la pista aislada para detección rápida sin ejecutar separación neuronal.
+                  </p>
+                  <label className="block w-full py-2 px-3 rounded bg-zinc-950 border border-dark-border border-dashed hover:border-purple-500 hover:text-purple-400 text-[10px] font-bold text-zinc-400 text-center cursor-pointer transition-all">
+                    {stemFile ? `🎵 ${stemFile.name}` : '📁 Seleccionar Stem (.mp3, .wav, .ogg)'}
+                    <input
+                      type="file"
+                      accept=".mp3,.wav,.ogg"
+                      onChange={(e) => setStemFile(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              ) : (
+                <p className="text-[9px] text-purple-300/80 bg-purple-950/20 border border-purple-900/30 rounded p-2 leading-tight">
+                  El worker Celery separará el audio maestro en 6 pistas usando <strong>Demucs (htdemucs_6s)</strong>: guitarra aislada, bajo, batería, voz y acompañamiento (con caché por canción).
+                </p>
+              )}
+
+              {/* Genre Profile & Sensitivity */}
+              <div className="pt-1 border-t border-dark-border/60 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="text-dark-muted shrink-0">Género / Estilo</span>
+                  <select
+                    value={aiGenre}
+                    onChange={(e) => setAiGenre(e.target.value)}
+                    title="Calibra densidad rítmica, filtro de ruido y acordes según el estilo de la canción"
+                    className="bg-zinc-900 border border-zinc-700/80 rounded px-1.5 py-0.5 text-[10px] text-zinc-200 focus:outline-none focus:border-purple-500 max-w-[155px]"
+                  >
+                    <option value="auto">Auto (Inteligente)</option>
+                    <option value="pop">Pop / Electrónica / Synth</option>
+                    <option value="ballad">Balada / Acústica / R&amp;B</option>
+                    <option value="rock">Rock / Indie / Punk</option>
+                    <option value="metal">Metal / Shred / Prog</option>
+                    <option value="funk">Funk / Hip-Hop / Urbano</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-dark-muted">Sensibilidad IA</span>
+                    <span className="font-mono text-zinc-300">
+                      {aiSensitivity}% · <strong className="uppercase text-purple-400">{activeDifficulty}</strong>
+                    </span>
+                  </div>
                   <input
-                    type="file"
-                    accept=".mp3,.wav,.ogg"
-                    onChange={(e) => setStemFile(e.target.files?.[0] || null)}
-                    className="hidden"
+                    type="range"
+                    min={20}
+                    max={100}
+                    step={5}
+                    value={aiSensitivity}
+                    onChange={(e) => setAiSensitivity(Number(e.target.value))}
+                    className="w-full h-1 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-purple-500"
                   />
-                </label>
+                </div>
               </div>
             </div>
 
@@ -569,17 +887,21 @@ export const Sidebar: React.FC = () => {
             <div className="space-y-2">
               <button
                 onClick={handleTriggerAI}
-                disabled={processingStatus === 'processing' || !stemFile}
+                disabled={processingStatus === 'processing' || (aiSourceMode === 'stem' ? !stemFile : !audioFile)}
                 className={`w-full py-2 px-3 rounded-lg flex items-center justify-center gap-2 text-xs font-bold transition-all ${
                   processingStatus === 'processing'
                     ? 'bg-purple-950/40 border border-purple-800 text-purple-400 cursor-not-allowed'
-                    : !stemFile
+                    : (aiSourceMode === 'stem' ? !stemFile : !audioFile)
                       ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed border border-zinc-700/50'
-                      : 'bg-purple-600 hover:bg-purple-700 text-white shadow-lg shadow-purple-600/10 active:scale-[0.98]'
+                      : 'bg-purple-600 hover:bg-purple-700 text-white shadow-lg shadow-purple-600/10 active:scale-[0.98] cursor-pointer'
                 }`}
               >
                 <Sparkles size={14} />
-                {processingStatus === 'processing' ? 'Analizando audio...' : 'Autogenerar Notas con IA'}
+                {processingStatus === 'processing'
+                  ? 'Analizando audio...'
+                  : aiSourceMode === 'demucs'
+                    ? 'Separar con Demucs y Generar Notas'
+                    : 'Autogenerar Notas con IA'}
               </button>
 
               <button
@@ -599,55 +921,120 @@ export const Sidebar: React.FC = () => {
           </>
         )}
 
+            {/* Detected BPM suggestion banner */}
+            {detectedBpm !== null && Math.abs(detectedBpm - (bpms[0]?.bpm ?? 120)) >= 2 && (
+              <div className="mt-3 bg-blue-950/30 border border-blue-800/50 rounded-lg p-2 flex items-center justify-between gap-2 text-[10px]">
+                <span className="text-blue-200">
+                  BPM detectado: <strong className="font-mono text-white">{detectedBpm}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBpm(detectedBpm);
+                    setDetectedBpm(null);
+                  }}
+                  className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white font-bold transition-colors cursor-pointer"
+                >
+                  Aplicar BPM
+                </button>
+              </div>
+            )}
+
             {/* AI Recommendations Dashboard */}
-            <div className="mt-4 flex-grow flex flex-col">
-              <div className="flex items-center justify-between mb-2">
+            <div className="mt-4 flex flex-col">
+              <div className="flex items-center justify-between mb-1.5 gap-1">
                 <span className="text-[10px] font-bold text-dark-muted uppercase tracking-wider">
-                  Recomendaciones detectadas ({aiSuggestions.length})
+                  Sugerencias ({visibleSuggestions.length}/{aiSuggestions.length})
                 </span>
                 {aiSuggestions.length > 0 && (
-                  <button
-                    onClick={acceptAllSuggestions}
-                    className="text-[10px] font-bold text-purple-400 hover:text-purple-300 transition-all bg-purple-950/40 hover:bg-purple-600 hover:text-white px-2 py-0.5 rounded border border-purple-800/40 cursor-pointer active:scale-95"
-                    title="Aceptar y agregar todas las sugerencias de la IA a la pista de una sola vez"
-                  >
-                    Aceptar todas
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() => acceptAllSuggestions(minConfidence)}
+                      disabled={visibleSuggestions.length === 0}
+                      className="text-[10px] font-bold text-purple-400 hover:text-white transition-all bg-purple-950/40 hover:bg-purple-600 px-2 py-0.5 rounded border border-purple-800/40 cursor-pointer active:scale-95 disabled:opacity-40"
+                      title="Aceptar y agregar las sugerencias filtradas a la pista"
+                    >
+                      Aceptar ({visibleSuggestions.length})
+                    </button>
+                    <button
+                      onClick={clearSuggestions}
+                      className="text-[10px] font-bold text-zinc-400 hover:text-rose-300 transition-all bg-zinc-900 hover:bg-rose-950/40 px-1.5 py-0.5 rounded border border-dark-border cursor-pointer"
+                      title="Descartar todas las sugerencias"
+                    >
+                      Limpiar
+                    </button>
+                  </div>
                 )}
               </div>
 
+              {aiSuggestions.length > 0 && (
+                <div className="mb-2 flex items-center gap-2 text-[9px] text-dark-muted">
+                  <span className="shrink-0">Confianza ≥ {(minConfidence * 100).toFixed(0)}%</span>
+                  <input
+                    type="range"
+                    min={0.3}
+                    max={0.95}
+                    step={0.05}
+                    value={minConfidence}
+                    onChange={(e) => setMinConfidence(Number(e.target.value))}
+                    className="w-full h-1 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-purple-500"
+                  />
+                </div>
+              )}
+
               <div className="space-y-2 max-h-48 overflow-y-auto pr-1 flex-grow">
-                {aiSuggestions.length === 0 ? (
+                {visibleSuggestions.length === 0 ? (
                   <div className="border border-dashed border-dark-border rounded-lg p-4 text-center text-xs text-dark-muted flex flex-col items-center justify-center gap-2">
                     <Activity size={18} className="text-dark-muted opacity-40 animate-pulse" />
-                    <span>No hay sugerencias de notas listas. Ejecuta el análisis de IA o DSP local.</span>
+                    <span>
+                      {aiSuggestions.length === 0
+                        ? 'No hay sugerencias de notas listas. Ejecuta el análisis de IA o DSP local.'
+                        : 'Ninguna sugerencia supera el filtro de confianza actual.'}
+                    </span>
                   </div>
                 ) : (
-                  aiSuggestions.map((sug) => (
+                  visibleSuggestions.map((sug) => (
                     <div 
                       key={sug.id}
-                      className="bg-zinc-900 border border-dark-border rounded-lg p-2 flex items-center justify-between gap-3 group hover:border-purple-600/40 transition-colors"
+                      onClick={() => setCurrentTick(sug.tick)}
+                      title="Clic para saltar al Tick en el editor"
+                      className="bg-zinc-900 border border-dark-border rounded-lg p-2 flex items-center justify-between gap-2 group hover:border-purple-600/40 transition-colors cursor-pointer"
                     >
-                      <div className="flex flex-col gap-0.5">
+                      <div className="flex flex-col gap-0.5 min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className="text-[10px] bg-purple-950 text-purple-400 px-1 py-0.2 rounded font-mono font-semibold">
+                          <span className="text-[10px] bg-purple-950 text-purple-400 px-1 py-0.2 rounded font-mono font-semibold shrink-0">
                             Tick {sug.tick}
                           </span>
-                          <span className="text-[10px] font-bold text-zinc-300">
+                          <span className="text-[10px] font-bold text-zinc-300 truncate">
                             {sug.reason}
                           </span>
                         </div>
                         <span className="text-[9px] text-dark-muted">
-                          Confianza: {(sug.confidence * 100).toFixed(0)}%
+                          Carril {sug.lane === 7 ? 'Open' : sug.lane + 1} · Confianza: {(sug.confidence * 100).toFixed(0)}%
                         </span>
                       </div>
-                      <button
-                        onClick={() => acceptAISuggestion(sug.id)}
-                        className="p-1 rounded bg-purple-950/40 hover:bg-purple-600 text-purple-400 hover:text-white transition-colors"
-                        title="Aceptar nota y agregar a pista"
-                      >
-                        <Check size={12} />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            acceptAISuggestion(sug.id);
+                          }}
+                          className="p-1 rounded bg-purple-950/40 hover:bg-purple-600 text-purple-400 hover:text-white transition-colors cursor-pointer"
+                          title="Aceptar nota y agregar a pista"
+                        >
+                          <Check size={12} />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            dismissAISuggestion(sug.id);
+                          }}
+                          className="p-1 rounded bg-zinc-800 hover:bg-rose-600 text-zinc-400 hover:text-white transition-colors cursor-pointer"
+                          title="Descartar sugerencia"
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
                     </div>
                   ))
                 )}
@@ -656,24 +1043,56 @@ export const Sidebar: React.FC = () => {
 
             {filteredWarnings.length > 0 && (
               <div className="mt-3 space-y-1.5">
-                <span className="text-[10px] font-bold text-amber-400 uppercase tracking-wider flex items-center gap-1">
-                  <AlertTriangle size={11} /> Alertas de Chart ({filteredWarnings.length})
-                </span>
-                {filteredWarnings.map((warn) => (
-                  <div
-                    key={warn.id}
-                    className="bg-amber-950/20 border border-amber-900/40 rounded-lg px-2.5 py-1.5 text-[10px] text-amber-200 flex items-start gap-1.5"
-                  >
-                    <AlertTriangle size={11} className="text-amber-400 shrink-0 mt-0.5" />
-                    <span>{warn.message}</span>
-                  </div>
-                ))}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold text-amber-400 uppercase tracking-wider flex items-center gap-1">
+                    <AlertTriangle size={11} /> QA y Alertas ({filteredWarnings.length})
+                  </span>
+                  {hasFixableQaIssues && (
+                    <button
+                      type="button"
+                      onClick={handleAutoFixChart}
+                      className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-950/50 hover:bg-emerald-700 text-emerald-300 hover:text-white border border-emerald-700/40 transition-colors cursor-pointer"
+                      title="Recortar sustains solapados y limpiar frases vacías"
+                    >
+                      Auto-Corregir
+                    </button>
+                  )}
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {filteredWarnings.map((warn) => {
+                    const style =
+                      warn.severity === 'error'
+                        ? 'bg-rose-950/25 border-rose-900/50 text-rose-200 hover:border-rose-600/60'
+                        : warn.severity === 'info'
+                          ? 'bg-blue-950/25 border-blue-900/50 text-blue-200 hover:border-blue-600/60'
+                          : 'bg-amber-950/20 border-amber-900/40 text-amber-200 hover:border-amber-600/60';
+                    const iconColor =
+                      warn.severity === 'error'
+                        ? 'text-rose-400'
+                        : warn.severity === 'info'
+                          ? 'text-blue-400'
+                          : 'text-amber-400';
+
+                    return (
+                      <button
+                        type="button"
+                        key={warn.id}
+                        onClick={() => setCurrentTick(warn.tick)}
+                        title="Clic para ir al tick en el editor"
+                        className={`w-full text-left border rounded-lg px-2.5 py-1.5 text-[10px] flex items-start gap-1.5 transition-colors cursor-pointer ${style}`}
+                      >
+                        <AlertTriangle size={11} className={`${iconColor} shrink-0 mt-0.5`} />
+                        <span>{warn.message}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
       </div>
 
       {/* 3. Real-time Clear Panel */}
-      <div className="p-4 bg-zinc-950/50">
+      <div className="p-4 bg-zinc-950/50 shrink-0 mt-auto">
         <button
           onClick={clearNotes}
           className="w-full py-1.5 rounded-lg border border-red-900/50 hover:bg-red-950/20 text-red-400 hover:text-red-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"

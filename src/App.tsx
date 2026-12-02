@@ -7,14 +7,17 @@ import { KeyboardLegend } from './features/editor/components/KeyboardLegend';
 import { useChartStore } from './store/useChartStore';
 import {
   Disc, Music4, Cpu, Cloud, CloudOff, RefreshCw, Upload, Download,
-  FileCode2, Save, FolderOpen, Menu, X
+  FileCode2, Save, FolderOpen, Menu, X, User
 } from 'lucide-react';
 import { MetadataModal } from './features/editor/components/MetadataModal';
+import { CloudProjectsModal } from './features/editor/components/CloudProjectsModal';
+import { HoverTip } from './features/editor/components/HoverTip';
 import { APIClient } from './core/api';
 import { exportToChartFile, generateSongIniContent } from './core/chartExporter';
 import { parseChartFile } from './core/chartImporter';
 import { exportToMidiFile } from './core/midi/midiExporter';
-import { getBPMAtTick } from './core/utils/timeUtils';
+import { getBPMAtTick, getTimeSignatureAtTick } from './core/utils/timeUtils';
+import { loadDraftFromStorage, saveDraftToStorage } from './core/autosave';
 import Swal from 'sweetalert2';
 
 const HEALTHCHECK_INTERVAL_MS = 15_000;
@@ -26,13 +29,22 @@ const App: React.FC = () => {
     activeDifficulty, 
     bpm,
     bpms,
+    timeSignatures,
+    ticksPerBeat,
     currentTick,
     songName, 
     audioFile, 
     metadata,
+    lyricsText,
+    hasUnsavedChanges,
     processingJobId,
+    authUser,
+    isAuthModalOpen,
     setAudioFile,
     setBpm,
+    setAuthUser,
+    setAuthModalOpen,
+    markSaved,
     importChartData,
     coverFile,
     videoFile
@@ -58,6 +70,40 @@ const App: React.FC = () => {
   useEffect(() => {
     setBpmDraft(String(bpm));
   }, [bpm]);
+
+  // Restore local autosave draft on initial mount if workspace is empty
+  useEffect(() => {
+    const draft = loadDraftFromStorage();
+    if (!draft) return;
+    try {
+      const parsed = JSON.parse(draft.projectJson) as { notes?: unknown[] };
+      if (Array.isArray(parsed.notes) && parsed.notes.length > 0 && useChartStore.getState().notes.length === 0) {
+        useChartStore.getState().loadProject(draft.projectJson);
+      }
+    } catch {
+      // Ignore malformed autosave draft
+    }
+  }, []);
+
+  // Debounced autosave to localStorage
+  useEffect(() => {
+    if (!hasUnsavedChanges && notes.length === 0) return;
+    const timer = setTimeout(() => {
+      saveDraftToStorage(useChartStore.getState().exportProject());
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [notes, bpms, metadata, lyricsText, hasUnsavedChanges]);
+
+  // Warn before closing tab if there are unsaved changes
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!hasUnsavedChanges) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedChanges]);
 
   const runHealthCheck = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -90,6 +136,16 @@ const App: React.FC = () => {
       window.removeEventListener('offline', runHealthCheck);
     };
   }, [runHealthCheck]);
+
+  // Restore authenticated user session if JWT exists
+  useEffect(() => {
+    if (APIClient.getAuthToken()) {
+      APIClient.getMe()
+        .then((user) => setAuthUser(user))
+        .catch(() => setAuthUser(null));
+    }
+    return APIClient.onUnauthorized(() => setAuthUser(null));
+  }, [setAuthUser]);
 
   const commitBpmDraft = () => {
     const parsed = parseFloat(bpmDraft);
@@ -145,6 +201,7 @@ const App: React.FC = () => {
 
   const handleSaveProject = () => {
     const jsonStr = useChartStore.getState().exportProject();
+    saveDraftToStorage(jsonStr);
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -154,6 +211,7 @@ const App: React.FC = () => {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    markSaved();
   };
 
   const handleChartImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -222,10 +280,17 @@ const App: React.FC = () => {
 
       // 1. Generate notes file (chart or mid)
       if (exportFormat === 'chart') {
-        const chartContent = exportToChartFile(notes, bpms, activeMeta, activeDifficulty);
+        const chartContent = exportToChartFile(
+          notes,
+          bpms,
+          activeMeta,
+          activeDifficulty,
+          ticksPerBeat,
+          timeSignatures
+        );
         zip.file("notes.chart", chartContent);
       } else {
-        const midiContent = exportToMidiFile(notes, bpms, activeMeta);
+        const midiContent = exportToMidiFile(notes, bpms, activeMeta, ticksPerBeat, timeSignatures);
         zip.file("notes.mid", midiContent);
       }
 
@@ -322,6 +387,7 @@ const App: React.FC = () => {
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
+      markSaved();
     } catch (err) {
       console.error("Failed to generate Clone Hero song folder zip", err);
       Swal.fire({
@@ -339,28 +405,28 @@ const App: React.FC = () => {
     <div className="flex flex-col h-screen w-screen bg-dark-bg font-sans overflow-hidden select-none">
       
       {/* Premium Header */}
-      <header className="h-14 lg:h-12 bg-zinc-950 border-b border-dark-border px-2 lg:px-4 flex items-center justify-between gap-2 lg:gap-4 z-20 shrink-0 overflow-x-auto hide-scrollbar">
-        <div className="flex items-center gap-2.5">
+      <header className="h-12 bg-zinc-950 border-b border-dark-border px-2 lg:px-3 flex items-center justify-between gap-2 z-30 shrink-0 overflow-x-auto lg:overflow-visible hide-scrollbar">
+        <div className="flex items-center gap-2 shrink-0">
           <div className="h-7 w-7 rounded-lg bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center glow-blue text-white shadow-lg">
             <Disc size={15} className="animate-spin" style={{ animationDuration: '4s' }} />
           </div>
-          <div className="flex flex-col hidden sm:flex">
+          <div className="hidden sm:flex flex-col">
             <span className="text-xs font-black uppercase tracking-wider text-zinc-100">Mooncharts</span>
-            <span className="text-[9px] font-medium text-dark-muted -mt-0.5">ESTILO MOONSCRAPER PRO CHART EDITOR</span>
+            <span className="hidden 2xl:block text-[9px] font-medium text-dark-muted -mt-0.5">ESTILO MOONSCRAPER PRO CHART EDITOR</span>
           </div>
         </div>
 
         {/* Dynamic Project Status Pills */}
-        <div className="flex items-center gap-2 lg:gap-3 shrink-0">
-          <div className="flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted shrink-0">
+        <div className="flex items-center gap-1.5 lg:gap-2 shrink-0">
+          <div className="hidden md:flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted shrink-0">
             <Music4 size={11} className="text-blue-500" />
-            <span>Pista: <strong className="text-zinc-200 truncate max-w-[80px] sm:max-w-[150px] inline-block align-bottom">{songName}</strong></span>
+            <strong className="text-zinc-200 truncate max-w-[90px] xl:max-w-[140px] inline-block align-bottom">{songName}</strong>
           </div>
           <label
-            className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-900 border border-dark-border focus-within:border-blue-500 text-[10px] text-dark-muted transition-colors"
+            className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900 border border-dark-border focus-within:border-blue-500 text-[10px] text-dark-muted transition-colors"
             title="Editar tempo base (20 - 400 BPM)"
           >
-            <span>BPM Base:</span>
+            <span className="hidden sm:inline">BPM:</span>
             <input
               type="number"
               min={20}
@@ -379,19 +445,30 @@ const App: React.FC = () => {
                   e.currentTarget.blur();
                 }
               }}
-              className="w-12 bg-transparent text-zinc-100 font-bold font-mono text-[11px] text-center focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+              className="w-11 bg-transparent text-zinc-100 font-bold font-mono text-[11px] text-center focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
             />
           </label>
-          <div className="hidden md:flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted">
+          <div className="hidden xl:flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted shrink-0">
+            <span title="Compás activo en la posición actual">
+              Compás:{' '}
+              <strong className="text-cyan-400 font-mono">
+                {(() => {
+                  const activeTs = getTimeSignatureAtTick(currentTick, timeSignatures);
+                  return `${activeTs.numerator}/${activeTs.denominator}`;
+                })()}
+              </strong>
+            </span>
+          </div>
+          <div className="hidden 2xl:flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted">
             <span title="BPM en la posición actual">BPM Actual: <strong className="text-emerald-400">{getBPMAtTick(currentTick, bpms)}</strong></span>
           </div>
-          <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.8 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted shrink-0">
-            <span>Notas en Pista: <strong className="text-zinc-200">{currentChartNotes.length}</strong></span>
+          <div className="hidden 2xl:flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-zinc-900 border border-dark-border text-[10px] text-dark-muted shrink-0">
+            <span>Notas: <strong className="text-zinc-200">{currentChartNotes.length}</strong></span>
           </div>
         </div>
 
         {/* Load & Export Actions */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           {/* Project Load / Save */}
           <input 
             type="file" 
@@ -400,25 +477,29 @@ const App: React.FC = () => {
             accept=".moonproject,.json" 
             className="hidden" 
           />
-          <button
-            onClick={() => projectInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
-            title="Cargar Proyecto Naitvo (.moonproject)"
-          >
-            <FolderOpen size={13} className="text-amber-400" />
-            <span className="hidden lg:inline">Cargar Proyecto</span>
-          </button>
+          <HoverTip label="Cargar Proyecto (.moonproject)">
+            <button
+              onClick={() => projectInputRef.current?.click()}
+              aria-label="Cargar Proyecto"
+              className="flex items-center gap-1.5 p-1.5 2xl:px-2.5 2xl:py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            >
+              <FolderOpen size={14} className="text-amber-400" />
+              <span className="hidden 2xl:inline">Cargar</span>
+            </button>
+          </HoverTip>
 
-          <button
-            onClick={handleSaveProject}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
-            title="Guardar Proyecto para editarlo luego"
-          >
-            <Save size={13} className="text-indigo-400" />
-            <span className="hidden lg:inline">Guardar Proyecto</span>
-          </button>
+          <HoverTip label="Guardar Proyecto (.moonproject)">
+            <button
+              onClick={handleSaveProject}
+              aria-label="Guardar Proyecto"
+              className="flex items-center gap-1.5 p-1.5 2xl:px-2.5 2xl:py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            >
+              <Save size={14} className="text-indigo-400" />
+              <span className="hidden 2xl:inline">Guardar</span>
+            </button>
+          </HoverTip>
 
-          <div className="w-px h-5 bg-dark-border mx-1"></div>
+          <div className="w-px h-5 bg-dark-border mx-0.5"></div>
 
           <input 
             type="file" 
@@ -427,16 +508,16 @@ const App: React.FC = () => {
             accept=".chart" 
             className="hidden" 
           />
-          <button
-            onClick={() => chartInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
-            title="Importar archivo notes.chart existente"
-          >
-            <FileCode2 size={13} className="text-purple-400" />
-            <span className="hidden lg:inline">Importar .chart</span>
-          </button>
-
-          <div className="w-px h-5 bg-dark-border mx-1"></div>
+          <HoverTip label="Importar notes.chart">
+            <button
+              onClick={() => chartInputRef.current?.click()}
+              aria-label="Importar .chart"
+              className="flex items-center gap-1.5 p-1.5 2xl:px-2.5 2xl:py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            >
+              <FileCode2 size={14} className="text-purple-400" />
+              <span className="hidden 2xl:inline">Importar .chart</span>
+            </button>
+          </HoverTip>
 
           <input 
             type="file" 
@@ -445,25 +526,27 @@ const App: React.FC = () => {
             accept=".mp3,.wav" 
             className="hidden" 
           />
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
-            title="Cargar archivo MP3 o WAV"
-          >
-            <Upload size={13} className="text-blue-400" />
-            <span className="hidden lg:inline">Cargar MP3/WAV</span>
-          </button>
-          
-          <button
-            onClick={() => setIsMetadataOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-[11px] font-bold text-white shadow-lg shadow-emerald-600/15 transition-all active:scale-95 glow-green cursor-pointer"
-            title="Personalizar propiedades y exportar como carpeta Clone Hero"
-          >
-            <Download size={13} />
-            <span className="hidden lg:inline">Exportar Carpeta</span>
-          </button>
+          <HoverTip label="Cargar Audio (MP3 / WAV)">
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Cargar Audio"
+              className="flex items-center gap-1.5 p-1.5 2xl:px-2.5 2xl:py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            >
+              <Upload size={14} className="text-blue-400" />
+              <span className="hidden 2xl:inline">Cargar Audio</span>
+            </button>
+          </HoverTip>
 
-          <div className="w-px h-5 bg-dark-border mx-1 lg:hidden"></div>
+          <HoverTip label="Exportar Carpeta Clone Hero">
+            <button
+              onClick={() => setIsMetadataOpen(true)}
+              aria-label="Exportar Carpeta"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-[11px] font-bold text-white shadow-lg shadow-emerald-600/15 transition-all active:scale-95 glow-green cursor-pointer"
+            >
+              <Download size={13} />
+              <span className="hidden sm:inline">Exportar</span>
+            </button>
+          </HoverTip>
 
           {/* Mobile Sidebar Toggle */}
           <button
@@ -475,47 +558,67 @@ const App: React.FC = () => {
           </button>
         </div>
 
-        {/* API connection state */}
-        <div className="flex items-center gap-2 text-xs shrink-0">
-          <button
-            type="button"
-            onClick={runHealthCheck}
-            title={apiHealth.detail ? `Estado: ${apiHealth.detail} (clic para verificar)` : 'Clic para verificar conexión con FastAPI'}
-            className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md font-semibold text-[10px] border transition-colors cursor-pointer ${
-              apiHealth.state === 'connected'
-                ? 'text-emerald-400 bg-emerald-950/20 border-emerald-900/40 hover:bg-emerald-950/40'
-                : apiHealth.state === 'checking'
-                  ? 'text-amber-400 bg-amber-950/20 border-amber-900/40'
-                  : 'text-rose-400 bg-rose-950/20 border-rose-900/40 hover:bg-rose-950/40'
-            }`}
-          >
-            {apiHealth.state === 'connected' ? (
-              <>
-                <Cloud size={11} /> <span className="hidden xl:inline">FastAPI Conectado</span>
-              </>
-            ) : apiHealth.state === 'checking' ? (
-              <>
-                <RefreshCw size={11} className="animate-spin" /> <span className="hidden xl:inline">Verificando FastAPI...</span>
-              </>
-            ) : (
-              <>
-                <CloudOff size={11} /> <span className="hidden xl:inline">FastAPI Desconectado</span>
-              </>
-            )}
-          </button>
+        {/* API connection & Auth state */}
+        <div className="flex items-center gap-1.5 text-xs shrink-0">
+          <HoverTip label={authUser ? `Cuenta: ${authUser.email}` : 'Cuenta / Proyectos en la Nube'} align="right">
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              aria-label="Cuenta y Nube"
+              className={`flex items-center gap-1.5 p-1.5 2xl:px-2.5 2xl:py-1 rounded-md font-semibold text-[10px] border transition-colors cursor-pointer ${
+                authUser
+                  ? 'text-blue-300 bg-blue-950/30 border-blue-800/50 hover:bg-blue-950/50'
+                  : 'text-zinc-300 bg-zinc-900 border-dark-border hover:border-blue-500/60 hover:text-white'
+              }`}
+            >
+              <User size={13} />
+              <span className="hidden 2xl:inline max-w-[140px] truncate">{authUser ? authUser.email : 'Cuenta / Nube'}</span>
+            </button>
+          </HoverTip>
 
-          <div
-            className={`hidden md:flex items-center gap-1.5 px-2 py-0.5 rounded-md font-semibold text-[10px] border ${
-              apiHealth.state === 'connected' && apiHealth.pipelineReady
-                ? 'text-purple-400 bg-purple-950/20 border-purple-900/40'
-                : 'text-zinc-400 bg-zinc-900/60 border-dark-border'
-            }`}
+          <HoverTip
+            label={
+              apiHealth.state === 'connected'
+                ? `FastAPI Conectado · ${apiHealth.pipelineReady ? 'Pipeline Demucs Listo' : 'Celery Offline'} (clic para verificar)`
+                : apiHealth.state === 'checking'
+                  ? 'Verificando FastAPI...'
+                  : `FastAPI Desconectado${apiHealth.detail ? `: ${apiHealth.detail}` : ''}`
+            }
+            align="right"
           >
-            <Cpu size={11} />
-            {apiHealth.state === 'connected' && apiHealth.pipelineReady
-              ? 'Madmom/Demucs Pipeline Ready'
-              : 'Pipeline Offline'}
-          </div>
+            <button
+              type="button"
+              onClick={runHealthCheck}
+              aria-label="Estado del Servidor Backend"
+              className={`flex items-center gap-1.5 p-1.5 xl:px-2 xl:py-1 rounded-md font-semibold text-[10px] border transition-colors cursor-pointer ${
+                apiHealth.state === 'connected'
+                  ? 'text-emerald-400 bg-emerald-950/20 border-emerald-900/40 hover:bg-emerald-950/40'
+                  : apiHealth.state === 'checking'
+                    ? 'text-amber-400 bg-amber-950/20 border-amber-900/40'
+                    : 'text-rose-400 bg-rose-950/20 border-rose-900/40 hover:bg-rose-950/40'
+              }`}
+            >
+              {apiHealth.state === 'connected' ? (
+                <>
+                  <Cloud size={13} />
+                  <Cpu size={12} className={apiHealth.pipelineReady ? 'text-purple-400' : 'text-zinc-500'} />
+                  <span className="hidden 2xl:inline">
+                    {apiHealth.pipelineReady ? 'API · Demucs Ready' : 'API · Worker Off'}
+                  </span>
+                </>
+              ) : apiHealth.state === 'checking' ? (
+                <>
+                  <RefreshCw size={13} className="animate-spin" />
+                  <span className="hidden 2xl:inline">Verificando...</span>
+                </>
+              ) : (
+                <>
+                  <CloudOff size={13} />
+                  <span className="hidden 2xl:inline">API Offline</span>
+                </>
+              )}
+            </button>
+          </HoverTip>
         </div>
       </header>
 
@@ -560,6 +663,12 @@ const App: React.FC = () => {
         isOpen={isMetadataOpen} 
         onClose={() => setIsMetadataOpen(false)} 
         onConfirmExport={handleExportChart} 
+      />
+
+      {/* Modal de autenticación JWT y proyectos en PostgreSQL */}
+      <CloudProjectsModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setAuthModalOpen(false)}
       />
 
     </div>

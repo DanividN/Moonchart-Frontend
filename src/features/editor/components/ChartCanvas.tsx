@@ -4,15 +4,31 @@ import { Note, useChartStore } from '../../../store/useChartStore';
 import { audioEngine } from '../../../core/audio/audioEngine';
 import type { WaveformEnvelope } from '../../../core/audio/waveform';
 import {
+  ClipboardNote,
+  copyNotesSelection,
   findNoteAtCanvasPoint,
   isNoteInsideStarPower,
   moveSelectedNotesSafely,
+  pasteNotesAtTick,
+  quantizeSelectedNotes,
 } from '../../../core/chartHelpers';
-import { tickToSeconds, secondsToTick } from '../../../core/utils/timeUtils';
+import {
+  getCrossedBeatsInInterval,
+  getGridLinesInRange,
+  getMeasureMarkersUpTo,
+  secondsToTick,
+  tickToSeconds,
+} from '../../../core/utils/timeUtils';
 
 export const ChartCanvas: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pendingHistorySnapshotRef = useRef<Note[] | null>(null);
+  const liveTickRef = useRef<number>(useChartStore.getState().currentTick);
+  const minimapCacheRef = useRef<{
+    key: string;
+    canvas: HTMLCanvasElement;
+    songEndTick: number;
+  } | null>(null);
   const [waveformEnvelope, setWaveformEnvelope] = useState<WaveformEnvelope | null>(
     () => audioEngine.getWaveformEnvelope()
   );
@@ -26,6 +42,7 @@ export const ChartCanvas: React.FC = () => {
   const {
     notes,
     bpms,
+    timeSignatures,
     isPlaying,
     currentTick,
     ticksPerBeat,
@@ -58,6 +75,7 @@ export const ChartCanvas: React.FC = () => {
 
   // Multi-Selection State Variables
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
+  const [clipboardNotes, setClipboardNotes] = useState<ClipboardNote[]>([]);
   const [selectionBox, setSelectionBox] = useState<{ startX: number; startY: number; endX: number; endY: number } | null>(null);
   const [isSelecting, setIsSelecting] = useState(false);
   const [isDraggingSelected, setIsDraggingSelected] = useState(false);
@@ -141,7 +159,37 @@ export const ChartCanvas: React.FC = () => {
     'rgba(249, 115, 22, 0.15)',
   ];
 
-  // Draw loop
+  // Precompute track notes and Star Power membership once per edit (O(1) per frame during playback)
+  const visibleNotes = React.useMemo(
+    () => notes.filter((n) => n.difficulty === activeDifficulty && n.instrument === activeInstrument),
+    [notes, activeDifficulty, activeInstrument]
+  );
+
+  const starPowerNoteIds = React.useMemo(() => {
+    const ids = new Set<string>();
+    const spPhrases = visibleNotes.filter((n) => n.type === 'star_power' && n.duration > 0);
+    if (spPhrases.length === 0) return ids;
+    for (const note of visibleNotes) {
+      if (isNoteInsideStarPower(note, spPhrases)) {
+        ids.add(note.id);
+      }
+    }
+    return ids;
+  }, [visibleNotes]);
+
+  useEffect(() => {
+    setSelectedNoteIds(new Set());
+    setSelectionBox(null);
+    setEditingNoteId(null);
+  }, [activeDifficulty, activeInstrument]);
+
+  useEffect(() => {
+    if (!isPlaying) {
+      liveTickRef.current = currentTick;
+    }
+  }, [currentTick, isPlaying]);
+
+  // Draw & Playback Loop (locked cleanly to display VSync via requestAnimationFrame)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -149,14 +197,87 @@ export const ChartCanvas: React.FC = () => {
     if (!ctx) return;
 
     let animationId: number;
+    let lastFrameTime = performance.now();
+    let lastStoreSyncTime = lastFrameTime;
+    let prevCueTick = liveTickRef.current;
+    const hasAudioOnStart = isPlaying && audioEngine.getDuration() > 0;
 
-    const render = () => {
+    const render = (now: number) => {
+      // Advance playhead smoothly at display refresh rate using sub-millisecond Web Audio clock
+      if (isPlaying) {
+        const dtSec = Math.min(0.1, Math.max(0, (now - lastFrameTime) / 1000));
+        lastFrameTime = now;
+
+        const stateNow = useChartStore.getState();
+        const activeBpms = stateNow.bpms;
+        const activeTpb = stateNow.ticksPerBeat;
+        const speed = stateNow.playbackSpeed || 1.0;
+        const audioOffset = stateNow.metadata.offset || 0;
+
+        let nextTick: number;
+        if (hasAudioOnStart) {
+          const chartTimeNow = tickToSeconds(liveTickRef.current, activeBpms, activeTpb) + dtSec * speed;
+          if (chartTimeNow < audioOffset) {
+            if (audioEngine.getIsPlaying()) {
+              audioEngine.pause();
+            }
+            nextTick = secondsToTick(chartTimeNow, activeBpms, activeTpb);
+          } else {
+            if (!audioEngine.getIsPlaying()) {
+              audioEngine.seek(chartTimeNow - audioOffset);
+              audioEngine.play();
+            }
+            nextTick = secondsToTick(audioEngine.getCurrentTime() + audioOffset, activeBpms, activeTpb);
+          }
+        } else {
+          const nextTimeOffline = tickToSeconds(liveTickRef.current, activeBpms, activeTpb) + dtSec * speed;
+          nextTick = secondsToTick(nextTimeOffline, activeBpms, activeTpb);
+        }
+
+        liveTickRef.current = nextTick;
+
+        // Fire metronome & note clap cues without waiting on React state updates
+        if (nextTick > prevCueTick) {
+          if (stateNow.metronomeEnabled) {
+            const crossedBeats = getCrossedBeatsInInterval(
+              prevCueTick,
+              nextTick,
+              activeTpb,
+              stateNow.timeSignatures
+            );
+            for (const beat of crossedBeats) {
+              audioEngine.playMetronomeTick(beat.isDownbeat);
+            }
+          }
+          if (stateNow.clapEnabled) {
+            const crossedPlayableNote = visibleNotes.some(
+              (n) => n.type !== 'star_power' && n.type !== 'solo' && n.tick > prevCueTick && n.tick <= nextTick
+            );
+            if (crossedPlayableNote) {
+              audioEngine.playNoteClap();
+            }
+          }
+        }
+        prevCueTick = nextTick;
+
+        // Throttle React store updates (~10 Hz) so header/badges stay fresh without hurting 60/120fps scrolling
+        if (now - lastStoreSyncTime >= 100) {
+          lastStoreSyncTime = now;
+          setCurrentTick(Math.round(nextTick));
+        }
+      }
+
+      const renderTick = isPlaying ? liveTickRef.current : useChartStore.getState().currentTick;
+
       const targetWidth = canvas.parentElement?.clientWidth || 800;
       const targetHeight = canvas.parentElement?.clientHeight || 600;
       if (canvas.width !== targetWidth) canvas.width = targetWidth;
       if (canvas.height !== targetHeight) canvas.height = targetHeight;
       const width = canvas.width;
       const height = canvas.height;
+
+      const playheadY = height * 0.8;
+      const renderTickToY = (tick: number) => playheadY - (tick - renderTick) * zoomY;
 
       // 1. Clear background
       ctx.fillStyle = '#09090b'; // zinc-950
@@ -206,9 +327,9 @@ export const ChartCanvas: React.FC = () => {
 
       // Add BPM alternating background tint
       bpms.forEach((bpmChange, idx) => {
-        const nextTick = idx < bpms.length - 1 ? bpms[idx+1].tick : Math.max(currentTick + 192000, bpmChange.tick + 192000);
-        const yStart = tickToY(bpmChange.tick, height);
-        const yEnd = tickToY(nextTick, height);
+        const nextTickBpm = idx < bpms.length - 1 ? bpms[idx+1].tick : Math.max(renderTick + 192000, bpmChange.tick + 192000);
+        const yStart = renderTickToY(bpmChange.tick);
+        const yEnd = renderTickToY(nextTickBpm);
         
         const topY = Math.min(yStart, yEnd);
         const bottomY = Math.max(yStart, yEnd);
@@ -221,27 +342,33 @@ export const ChartCanvas: React.FC = () => {
         }
       });
 
-      // 4. Draw Beat & Measure Grid Lines (Dynamic frustum)
-      const ticksPerInterval = ticksPerBeat / (quantization / 4);
-      const startVisibleTick = Math.max(0, yToTick(height, height) - 100);
-      const endVisibleTick = yToTick(0, height) + 100;
+      // 4. Draw Beat & Measure Grid Lines (Dynamic frustum, supporting variable time signatures)
+      const visibleBottomTick = Math.max(0, renderTick + (playheadY - height) / zoomY);
+      const visibleTopTick = Math.max(0, renderTick + playheadY / zoomY);
+      const startVisibleTick = Math.max(0, visibleBottomTick - 100);
+      const endVisibleTick = visibleTopTick + 100;
 
-      for (let t = Math.floor(startVisibleTick / ticksPerInterval) * ticksPerInterval; t <= endVisibleTick; t += ticksPerInterval) {
-        const y = tickToY(t, height);
+      const gridLines = getGridLinesInRange({
+        startTick: startVisibleTick,
+        endTick: endVisibleTick,
+        ticksPerBeat,
+        quantization,
+        timeSignatures,
+      });
+
+      for (const line of gridLines) {
+        const y = renderTickToY(line.tick);
         if (y < 0 || y > height) continue;
 
-        const isMeasure = t % (ticksPerBeat * 4) === 0;
-        const isBeat = t % ticksPerBeat === 0;
-
-        if (isMeasure) {
-          ctx.strokeStyle = 'rgba(244, 244, 245, 0.4)'; // zinc-100
+        if (line.isMeasure) {
+          ctx.strokeStyle = 'rgba(244, 244, 245, 0.42)'; // zinc-100
           ctx.lineWidth = 2;
-          // Label measure index
-          ctx.fillStyle = 'rgba(244, 244, 245, 0.3)';
+          ctx.fillStyle = 'rgba(244, 244, 245, 0.35)';
           ctx.font = '10px JetBrains Mono';
-          ctx.fillText(`M ${(t / (ticksPerBeat * 4)) + 1}`, startX - 35, y + 4);
-        } else if (isBeat) {
-          ctx.strokeStyle = 'rgba(113, 113, 122, 0.3)'; // zinc-500
+          ctx.textAlign = 'left';
+          ctx.fillText(`M ${line.measureNumber}`, startX - 38, y + 4);
+        } else if (line.isBeat) {
+          ctx.strokeStyle = 'rgba(113, 113, 122, 0.32)'; // zinc-500
           ctx.lineWidth = 1.5;
         } else {
           ctx.strokeStyle = 'rgba(63, 63, 70, 0.15)'; // zinc-700
@@ -254,12 +381,13 @@ export const ChartCanvas: React.FC = () => {
         ctx.stroke();
       }
 
-      // 4b. Draw BPM Markers
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.8)'; // Green text
+      // 4b. Draw BPM & Time Signature Markers
+      const bpmLabelTicks = new Set(bpms.map((b) => b.tick));
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.85)'; // Green text
       ctx.font = 'bold 10px Inter';
       ctx.textAlign = 'left';
       bpms.forEach(bpmChange => {
-        const y = tickToY(bpmChange.tick, height);
+        const y = renderTickToY(bpmChange.tick);
         if (y < -20 || y > height + 20) return;
 
         ctx.fillText(`${bpmChange.bpm} BPM`, startX + totalHighwayWidth + 10, y + 4);
@@ -272,17 +400,36 @@ export const ChartCanvas: React.FC = () => {
         ctx.stroke();
       });
 
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.9)'; // Cyan text for Compas
+      ctx.font = 'bold 10px JetBrains Mono';
+      ctx.textAlign = 'left';
+      timeSignatures.forEach((tsChange) => {
+        const y = renderTickToY(tsChange.tick);
+        if (y < -20 || y > height + 20) return;
+        const labelOffsetX = bpmLabelTicks.has(tsChange.tick) ? 68 : 10;
+
+        ctx.fillText(`${tsChange.numerator}/${tsChange.denominator}`, startX + totalHighwayWidth + labelOffsetX, y + 4);
+
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(startX, y);
+        ctx.lineTo(startX + totalHighwayWidth + 8, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      });
+
       // 5. Render real audio waveform envelope (or subtle center reference line when idle)
       const audioOffset = useChartStore.getState().metadata.offset || 0;
       ctx.strokeStyle = waveformEnvelope ? 'rgba(59, 130, 246, 0.28)' : 'rgba(59, 130, 246, 0.08)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       if (waveformEnvelope) {
-        const playheadY = height * 0.8;
         const maxAmplitude = totalHighwayWidth * 0.42;
 
         for (let y = 0; y < height; y += 4) {
-          const rawTick = currentTick + (playheadY - y) / zoomY;
+          const rawTick = renderTick + (playheadY - y) / zoomY;
           if (rawTick < 0) continue;
           const timeSecs = tickToSeconds(rawTick, bpms, ticksPerBeat) - audioOffset;
           const bin = Math.floor(timeSecs * waveformEnvelope.binsPerSecond);
@@ -300,7 +447,7 @@ export const ChartCanvas: React.FC = () => {
 
       // 5b. Draw Audio Offset Handle (Zero-line marker)
       const offsetTick = secondsToTick(audioOffset, bpms, ticksPerBeat);
-      const offsetY = tickToY(offsetTick, height);
+      const offsetY = renderTickToY(offsetTick);
       if (offsetY >= 0 && offsetY <= height) {
         ctx.strokeStyle = isHoveringOffsetHandle || isDraggingOffset ? '#10b981' : 'rgba(16, 185, 129, 0.4)';
         ctx.lineWidth = isHoveringOffsetHandle || isDraggingOffset ? 3 : 2;
@@ -327,7 +474,7 @@ export const ChartCanvas: React.FC = () => {
 
       // 6. Draw AI suggestions as semi-transparent neon circles
       aiSuggestions.forEach((sug) => {
-        const y = tickToY(sug.tick, height);
+        const y = renderTickToY(sug.tick);
         if (y < -20 || y > height + 20) return;
 
         const isSpecial = sug.lane === 7 || sug.type === 'kick_pedal';
@@ -357,19 +504,17 @@ export const ChartCanvas: React.FC = () => {
       });
 
       // 7. Render placed MIDI Notes (Frustum Culled)
-      const visibleNotes = notes.filter((n) => n.difficulty === activeDifficulty && n.instrument === activeInstrument);
-
       // Pass 1: Underlay highlights for special sections (Star Power / Solo)
       visibleNotes.forEach((note) => {
         if (note.duration <= 0) return;
-        const y = tickToY(note.tick, height);
-        const endY = tickToY(note.tick + note.duration, height);
+        const y = renderTickToY(note.tick);
+        const endY = renderTickToY(note.tick + note.duration);
 
         if (Math.min(y, endY) > height + 50 || Math.max(y, endY) < -50) return;
 
         if (note.type === 'star_power') {
           // pulsing white glow
-          const pulse = 0.12 + 0.05 * Math.sin(Date.now() / 250);
+          const pulse = 0.12 + 0.05 * Math.sin(now / 250);
           ctx.fillStyle = `rgba(255, 255, 255, ${pulse})`;
           ctx.fillRect(startX, endY, totalHighwayWidth, y - endY);
           ctx.strokeStyle = '#ffffff';
@@ -382,7 +527,7 @@ export const ChartCanvas: React.FC = () => {
           ctx.fillText('⚡ STAR POWER ⚡', startX + 10, y - 8);
         } else if (note.type === 'solo') {
           // pulsing electric crimson glow
-          const pulse = 0.12 + 0.04 * Math.sin(Date.now() / 200);
+          const pulse = 0.12 + 0.04 * Math.sin(now / 200);
           ctx.fillStyle = `rgba(239, 68, 68, ${pulse})`;
           ctx.fillRect(startX, endY, totalHighwayWidth, y - endY);
           ctx.strokeStyle = '#ef4444';
@@ -398,8 +543,8 @@ export const ChartCanvas: React.FC = () => {
 
       // Pass 2: Main note rendering (Jewels, sustains, kicks)
       visibleNotes.forEach((note) => {
-        const y = tickToY(note.tick, height);
-        const endY = tickToY(note.tick + note.duration, height);
+        const y = renderTickToY(note.tick);
+        const endY = renderTickToY(note.tick + note.duration);
 
         // Skip rendering if fully out of screen
         if (Math.min(y, endY) > height + 50 || Math.max(y, endY) < -50) return;
@@ -542,7 +687,7 @@ export const ChartCanvas: React.FC = () => {
         }
 
         // B. Draw Sustain tail if duration > 0
-        const inStarPower = isNoteInsideStarPower(note, visibleNotes);
+        const inStarPower = starPowerNoteIds.has(note.id);
         const noteColor =
           note.type === 'star_power' || inStarPower
             ? '#eab308'
@@ -564,25 +709,25 @@ export const ChartCanvas: React.FC = () => {
           ctx.stroke();
         }
 
-        // C. Draw Premium glossy note jewel
-        
-        // Highlight active, hovered or selected notes
+        // C. Draw Premium glossy note jewel (vector halo avoids expensive per-note shadowBlur)
         const isHoveredOrDragged = note.id === hoveredNoteId;
         const isSelected = selectedNoteIds.has(note.id);
         if (isSelected || isHoveredOrDragged) {
           ctx.strokeStyle = isSelected ? '#3b82f6' : '#ffffff';
-          ctx.lineWidth = isSelected ? 4.5 : 3.5;
-          ctx.shadowBlur = isSelected ? 22 : 18;
-          ctx.shadowColor = isSelected ? '#3b82f6' : '#ffffff';
+          ctx.lineWidth = isSelected ? 4 : 3;
           ctx.beginPath();
           ctx.arc(x, y, 19, 0, Math.PI * 2);
           ctx.stroke();
-          ctx.shadowBlur = 0; // reset
         }
 
-        ctx.shadowBlur = 12;
-        ctx.shadowColor = noteColor;
-        
+        // Subtle fast outer halo ring
+        ctx.fillStyle = noteColor;
+        ctx.globalAlpha = 0.22;
+        ctx.beginPath();
+        ctx.arc(x, y, 18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1.0;
+
         ctx.fillStyle = noteColor;
         ctx.beginPath();
         ctx.arc(x, y, 15, 0, Math.PI * 2);
@@ -591,7 +736,6 @@ export const ChartCanvas: React.FC = () => {
         // Outer ring
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 2.5;
-        ctx.shadowBlur = 0; // reset
         ctx.beginPath();
         ctx.arc(x, y, 12, 0, Math.PI * 2);
         ctx.stroke();
@@ -608,7 +752,7 @@ export const ChartCanvas: React.FC = () => {
 
       // 8. Draw Cursor Placement Preview
       if (hoveredLane !== null && hoveredTick !== null && selectedTool === 'pencil') {
-        const y = tickToY(hoveredTick, height);
+        const y = renderTickToY(hoveredTick);
         const x = getCanvasX(hoveredLane, width) + LANE_WIDTH / 2;
 
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
@@ -621,17 +765,12 @@ export const ChartCanvas: React.FC = () => {
       }
 
       // 9. Draw Synchronized Playhead Line (The hit zone)
-      const playheadY = height * 0.8;
       ctx.strokeStyle = '#f43f5e'; // Vibrant Rose
       ctx.lineWidth = 3.5;
-      ctx.shadowBlur = 15;
-      ctx.shadowColor = 'rgba(244, 63, 94, 0.6)';
-      
       ctx.beginPath();
       ctx.moveTo(startX - 20, playheadY);
       ctx.lineTo(startX + totalHighwayWidth + 20, playheadY);
       ctx.stroke();
-      ctx.shadowBlur = 0; // reset
 
       // Playhead handle arrows
       ctx.fillStyle = '#f43f5e';
@@ -659,79 +798,122 @@ export const ChartCanvas: React.FC = () => {
       }
 
       // FPS tracking or Time signature legend
-      const timeInSecs = tickToSeconds(currentTick, bpms, ticksPerBeat);
+      const timeInSecs = tickToSeconds(renderTick, bpms, ticksPerBeat);
       ctx.fillStyle = 'rgba(244, 244, 245, 0.5)';
       ctx.font = '11px JetBrains Mono';
       ctx.textAlign = 'right';
-      ctx.fillText(`TIME: ${timeInSecs.toFixed(2)}s | TICK: ${Math.floor(currentTick)}`, width - 100, height - 20);
+      ctx.fillText(`TIME: ${timeInSecs.toFixed(2)}s | TICK: ${Math.floor(renderTick)}`, width - 100, height - 20);
 
-      // 10. Draw VS Code style high-tech minimap
+      // 10. Draw VS Code style high-tech minimap (static notes cached offscreen)
       const duration = audioEngine.getDuration() || 180;
+      const maxNoteTick = visibleNotes.length > 0 ? visibleNotes[visibleNotes.length - 1].tick : 0;
       const songEndTick = Math.max(
         secondsToTick(duration, bpms, ticksPerBeat),
-        notes.length > 0 ? Math.max(...notes.map(n => n.tick)) + 1920 : 19200
+        maxNoteTick > 0 ? maxNoteTick + 1920 : 19200
       );
 
       const minimapX = width - 85;
       const minimapWidth = 70;
       const minimapY = 20;
       const minimapHeight = height - 60; // leave some space at the bottom
+      const measureOffsetX = 36;
+      const tsSignatureKey = timeSignatures.map((t) => `${t.tick}:${t.numerator}/${t.denominator}`).join(',');
+      const cacheKey = `${height}-${songEndTick}-${ticksPerBeat}-${visibleNotes.length}-${bpms.length}-${tsSignatureKey}-${activeInstrument}-${activeDifficulty}`;
 
-      // Minimap background track
-      ctx.fillStyle = 'rgba(9, 9, 11, 0.85)';
-      ctx.strokeStyle = 'rgba(63, 63, 70, 0.4)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(minimapX, minimapY, minimapWidth, minimapHeight, 6);
-      ctx.fill();
-      ctx.stroke();
+      if (!minimapCacheRef.current || minimapCacheRef.current.key !== cacheKey) {
+        const offCanvas = minimapCacheRef.current?.canvas || document.createElement('canvas');
+        offCanvas.width = minimapWidth + measureOffsetX + 4;
+        offCanvas.height = minimapHeight + 12;
+        const mCtx = offCanvas.getContext('2d');
+        if (mCtx) {
+          mCtx.clearRect(0, 0, offCanvas.width, offCanvas.height);
+          const localX = measureOffsetX;
+          const localY = 6;
 
-      // Render Star Power and Solo sections inside minimap as colored zones
-      visibleNotes.forEach(note => {
-        if (note.duration > 0) {
-          const yStart = minimapY + minimapHeight - (note.tick / songEndTick) * minimapHeight;
-          const yEnd = minimapY + minimapHeight - ((note.tick + note.duration) / songEndTick) * minimapHeight;
-          if (note.type === 'star_power') {
-            ctx.fillStyle = 'rgba(234, 179, 8, 0.25)';
-            ctx.fillRect(minimapX + 1, yEnd, minimapWidth - 2, Math.max(3, yStart - yEnd));
-          } else if (note.type === 'solo') {
-            ctx.fillStyle = 'rgba(239, 68, 68, 0.25)';
-            ctx.fillRect(minimapX + 1, yEnd, minimapWidth - 2, Math.max(3, yStart - yEnd));
+          mCtx.fillStyle = 'rgba(9, 9, 11, 0.85)';
+          mCtx.strokeStyle = 'rgba(63, 63, 70, 0.4)';
+          mCtx.lineWidth = 1;
+          mCtx.beginPath();
+          mCtx.roundRect(localX, localY, minimapWidth, minimapHeight, 6);
+          mCtx.fill();
+          mCtx.stroke();
+
+          // Render Star Power and Solo sections inside minimap as colored zones
+          visibleNotes.forEach((note) => {
+            if (note.duration > 0 && (note.type === 'star_power' || note.type === 'solo')) {
+              const yStart = localY + minimapHeight - (note.tick / songEndTick) * minimapHeight;
+              const yEnd = localY + minimapHeight - ((note.tick + note.duration) / songEndTick) * minimapHeight;
+              mCtx.fillStyle = note.type === 'star_power' ? 'rgba(234, 179, 8, 0.25)' : 'rgba(239, 68, 68, 0.25)';
+              mCtx.fillRect(localX + 1, yEnd, minimapWidth - 2, Math.max(3, yStart - yEnd));
+            }
+          });
+
+          // Render mini notes in minimap (O(1) StarPower color lookup)
+          visibleNotes.forEach((note) => {
+            const noteMinimapY = localY + minimapHeight - (note.tick / songEndTick) * minimapHeight;
+            const laneNorm = note.lane === 7 ? 0 : note.lane;
+            const noteMinimapX = localX + 6 + (laneNorm / 5) * (minimapWidth - 16);
+            const inSp = starPowerNoteIds.has(note.id);
+            mCtx.fillStyle = inSp
+              ? '#ffffff'
+              : note.type === 'star_power'
+                ? '#ffffff'
+                : note.type === 'solo'
+                  ? '#ef4444'
+                  : LANE_COLORS[laneNorm] || '#ffffff';
+            mCtx.fillRect(noteMinimapX, noteMinimapY - 1, 8, 2);
+          });
+
+          // Render BPM & Time Signature markers in minimap
+          bpms.forEach((bpmChange) => {
+            const y = localY + minimapHeight - (bpmChange.tick / songEndTick) * minimapHeight;
+            if (y >= localY && y <= localY + minimapHeight) {
+              mCtx.strokeStyle = 'rgba(16, 185, 129, 0.8)';
+              mCtx.lineWidth = 1;
+              mCtx.beginPath();
+              mCtx.moveTo(localX, y);
+              mCtx.lineTo(localX + minimapWidth, y);
+              mCtx.stroke();
+            }
+          });
+
+          timeSignatures.forEach((tsChange) => {
+            const y = localY + minimapHeight - (tsChange.tick / songEndTick) * minimapHeight;
+            if (y >= localY && y <= localY + minimapHeight) {
+              mCtx.strokeStyle = 'rgba(34, 211, 238, 0.8)';
+              mCtx.lineWidth = 1;
+              mCtx.beginPath();
+              mCtx.moveTo(localX, y);
+              mCtx.lineTo(localX + minimapWidth, y);
+              mCtx.stroke();
+            }
+          });
+
+          // Measure ticks indicators along minimap (every 10 measures, respecting time signatures)
+          mCtx.fillStyle = 'rgba(244, 244, 245, 0.3)';
+          mCtx.font = '7px "JetBrains Mono"';
+          mCtx.textAlign = 'right';
+          const measureMarkers = getMeasureMarkersUpTo(songEndTick, ticksPerBeat, timeSignatures, 10);
+          for (const marker of measureMarkers) {
+            const mY = localY + minimapHeight - (marker.tick / songEndTick) * minimapHeight;
+            if (mY >= localY && mY <= localY + minimapHeight) {
+              mCtx.fillText(`M${marker.measureNumber}`, localX - 4, mY + 2.5);
+              mCtx.strokeStyle = 'rgba(113, 113, 122, 0.2)';
+              mCtx.beginPath();
+              mCtx.moveTo(localX, mY);
+              mCtx.lineTo(localX + 6, mY);
+              mCtx.stroke();
+            }
           }
         }
-      });
+        minimapCacheRef.current = { key: cacheKey, canvas: offCanvas, songEndTick };
+      }
 
-      // Render mini notes in minimap
-      visibleNotes.forEach(note => {
-        const noteMinimapY = minimapY + minimapHeight - (note.tick / songEndTick) * minimapHeight;
-        const noteMinimapX = minimapX + 6 + (note.lane / 5) * (minimapWidth - 16);
+      ctx.drawImage(minimapCacheRef.current.canvas, minimapX - measureOffsetX, minimapY - 6);
 
-        // Check if note is inside star power dynamically
-        const isNoteInStarPower = isNoteInsideStarPower(note, visibleNotes);
-
-        ctx.fillStyle = isNoteInStarPower ? '#ffffff' : (note.type === 'star_power' ? '#ffffff' : (note.type === 'solo' ? '#ef4444' : LANE_COLORS[note.lane]));
-        ctx.fillRect(noteMinimapX, noteMinimapY - 1, 8, 2);
-      });
-
-      // Render BPM markers in minimap
-      bpms.forEach(bpmChange => {
-        const y = minimapY + minimapHeight - (bpmChange.tick / songEndTick) * minimapHeight;
-        if (y >= minimapY && y <= minimapY + minimapHeight) {
-          ctx.strokeStyle = 'rgba(16, 185, 129, 0.8)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(minimapX, y);
-          ctx.lineTo(minimapX + minimapWidth, y);
-          ctx.stroke();
-        }
-      });
-
-      // Draw Viewport Box (currently visible tick range)
-      const visibleStartTick = yToTick(height, height);
-      const visibleEndTick = yToTick(0, height);
-
-      const vY1 = Math.min(minimapY + minimapHeight, Math.max(minimapY, minimapY + minimapHeight - (visibleStartTick / songEndTick) * minimapHeight));
-      const vY2 = Math.min(minimapY + minimapHeight, Math.max(minimapY, minimapY + minimapHeight - (visibleEndTick / songEndTick) * minimapHeight));
+      // Draw dynamic Viewport Box (currently visible tick range)
+      const vY1 = Math.min(minimapY + minimapHeight, Math.max(minimapY, minimapY + minimapHeight - (visibleBottomTick / songEndTick) * minimapHeight));
+      const vY2 = Math.min(minimapY + minimapHeight, Math.max(minimapY, minimapY + minimapHeight - (visibleTopTick / songEndTick) * minimapHeight));
 
       const boxTop = Math.min(vY1, vY2);
       const boxBottom = Math.max(vY1, vY2);
@@ -744,40 +926,54 @@ export const ChartCanvas: React.FC = () => {
       ctx.fill();
       ctx.stroke();
 
-      // Measure ticks indicators along minimap (every 10 measures)
-      ctx.fillStyle = 'rgba(244, 244, 245, 0.3)';
-      ctx.font = '7px "JetBrains Mono"';
-      ctx.textAlign = 'right';
-      
-      const totalMeasures = Math.ceil(songEndTick / (ticksPerBeat * 4));
-      for (let m = 0; m < totalMeasures; m += 10) {
-        const mTick = m * ticksPerBeat * 4;
-        const mY = minimapY + minimapHeight - (mTick / songEndTick) * minimapHeight;
-        if (mY >= minimapY && mY <= minimapY + minimapHeight) {
-          ctx.fillText(`M${m + 1}`, minimapX - 4, mY + 2.5);
-          ctx.strokeStyle = 'rgba(113, 113, 122, 0.2)';
-          ctx.beginPath();
-          ctx.moveTo(minimapX, mY);
-          ctx.lineTo(minimapX + 6, mY);
-          ctx.stroke();
-        }
-      }
-
       animationId = requestAnimationFrame(render);
     };
 
-    render();
+    animationId = requestAnimationFrame(render);
 
     return () => {
       cancelAnimationFrame(animationId);
     };
-  }, [notes, bpms, ticksPerBeat, waveformEnvelope, isPlaying, currentTick, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, snapToGrid, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isSelecting, isDraggingSelected, isHoveringOffsetHandle, isDraggingOffset, isHoveringBPM]);
+  }, [visibleNotes, starPowerNoteIds, bpms, timeSignatures, ticksPerBeat, waveformEnvelope, isPlaying, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isHoveringOffsetHandle, isDraggingOffset]);
+
+  const handleCopySelection = React.useCallback(() => {
+    const copied = copyNotesSelection(notes, selectedNoteIds);
+    if (copied.length > 0) {
+      setClipboardNotes(copied);
+    }
+    return copied;
+  }, [notes, selectedNoteIds]);
+
+  const handlePasteAt = React.useCallback(
+    (targetTick: number) => {
+      if (clipboardNotes.length === 0) return;
+      pushHistory();
+      const { nextNotes, pastedIds } = pasteNotesAtTick({
+        clipboard: clipboardNotes,
+        targetTick,
+        existingNotes: useChartStore.getState().notes,
+        activeInstrument,
+        activeDifficulty,
+      });
+      useChartStore.setState({ notes: nextNotes, hasUnsavedChanges: true });
+      setSelectedNoteIds(new Set(pastedIds));
+    },
+    [clipboardNotes, pushHistory, activeInstrument, activeDifficulty]
+  );
+
+  const handleQuantizeSelection = React.useCallback(() => {
+    if (selectedNoteIds.size === 0) return;
+    const stepTicks = Math.max(12, Math.round(ticksPerBeat / (quantization / 4)));
+    pushHistory();
+    const quantized = quantizeSelectedNotes(useChartStore.getState().notes, selectedNoteIds, stepTicks);
+    useChartStore.setState({ notes: quantized, hasUnsavedChanges: true });
+  }, [selectedNoteIds, ticksPerBeat, quantization, pushHistory]);
 
   // Selection & Editor Key Shortcut Handlers
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Avoid hotkeys if typing in a text input (like lyric editing)
-      if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA') {
+      if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA' || document.activeElement?.tagName === 'SELECT') {
         return;
       }
 
@@ -804,6 +1000,68 @@ export const ChartCanvas: React.FC = () => {
         e.preventDefault();
         const visible = notes.filter(n => n.difficulty === activeDifficulty && n.instrument === activeInstrument);
         setSelectedNoteIds(new Set(visible.map(n => n.id)));
+        return;
+      }
+
+      // Ctrl + C / Ctrl + X / Ctrl + V: Copy / Cut / Paste selected notes
+      if ((e.ctrlKey || e.metaKey) && keyLower === 'c' && selectedNoteIds.size > 0) {
+        e.preventDefault();
+        handleCopySelection();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && keyLower === 'x' && selectedNoteIds.size > 0) {
+        e.preventDefault();
+        const copied = handleCopySelection();
+        if (copied.length > 0) {
+          pushHistory();
+          useChartStore.setState((state) => ({
+            notes: state.notes.filter((n) => !selectedNoteIds.has(n.id)),
+            hasUnsavedChanges: true,
+          }));
+          setSelectedNoteIds(new Set());
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && keyLower === 'v' && clipboardNotes.length > 0) {
+        e.preventDefault();
+        const targetTick = hoveredTick !== null ? hoveredTick : currentTick;
+        handlePasteAt(targetTick);
+        return;
+      }
+
+      // K: Quantize selected notes to active grid step
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && keyLower === 'k' && selectedNoteIds.size > 0) {
+        e.preventDefault();
+        handleQuantizeSelection();
+        return;
+      }
+
+      // ArrowUp / ArrowDown: Step playhead by grid interval (or nudge selection with Shift)
+      if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        const stepTicks = Math.max(12, Math.round(ticksPerBeat / (quantization / 4)));
+        const delta = e.key === 'ArrowUp' ? stepTicks : -stepTicks;
+        if (e.shiftKey && selectedNoteIds.size > 0) {
+          const orig = new Map<string, { tick: number; lane: number }>();
+          notes.forEach((n) => {
+            if (selectedNoteIds.has(n.id)) orig.set(n.id, { tick: n.tick, lane: n.lane });
+          });
+          const moved = moveSelectedNotesSafely(
+            notes,
+            selectedNoteIds,
+            orig,
+            delta,
+            0,
+            activeInstrument,
+            activeDifficulty
+          );
+          if (moved) {
+            pushHistory();
+            useChartStore.setState({ notes: moved, hasUnsavedChanges: true });
+          }
+        } else {
+          setCurrentTick(Math.max(0, currentTick + delta));
+        }
         return;
       }
 
@@ -840,7 +1098,8 @@ export const ChartCanvas: React.FC = () => {
         pushHistory();
         const idsToDelete = Array.from(selectedNoteIds);
         useChartStore.setState((state) => ({
-          notes: state.notes.filter(n => !idsToDelete.includes(n.id))
+          notes: state.notes.filter(n => !idsToDelete.includes(n.id)),
+          hasUnsavedChanges: true,
         }));
         setSelectedNoteIds(new Set());
       }
@@ -871,60 +1130,16 @@ export const ChartCanvas: React.FC = () => {
     
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [notes, activeDifficulty, activeInstrument, selectedNoteIds, hoveredTick, currentTick, addNote, pushHistory, undo, redo, togglePlay, setSelectedTool]);
+  }, [notes, activeDifficulty, activeInstrument, selectedNoteIds, clipboardNotes, hoveredTick, currentTick, ticksPerBeat, quantization, addNote, pushHistory, undo, redo, togglePlay, setSelectedTool, setCurrentTick, handleCopySelection, handlePasteAt, handleQuantizeSelection]);
 
-  // Handle Playback Simulation & Audio Sync
+  // Commit exact paused playhead tick cleanly when playback stops
+  const wasPlayingRef = useRef(isPlaying);
   useEffect(() => {
-    if (!isPlaying) return;
-
-    const hasAudio = audioEngine.getDuration() > 0;
-    const currentState = useChartStore.getState();
-    const audioOffset = currentState.metadata.offset || 0;
-
-    let lastTime = performance.now();
-    const interval = setInterval(() => {
-      const now = performance.now();
-      const delta = now - lastTime;
-      lastTime = now;
-
-      const currentState = useChartStore.getState();
-      const currentTick = currentState.currentTick;
-      const bpms = currentState.bpms;
-      const ticksPerBeat = currentState.ticksPerBeat;
-      
-      const currentTimeOffline = tickToSeconds(currentTick, bpms, ticksPerBeat);
-      const nextTimeOffline = currentTimeOffline + (delta / 1000);
-      const nextTickOffline = secondsToTick(nextTimeOffline, bpms, ticksPerBeat);
-      const chartTimeOffline = nextTimeOffline;
-
-      if (hasAudio) {
-        if (chartTimeOffline < audioOffset) {
-          // We are in the silent offset period before audio starts
-          if (audioEngine.getIsPlaying()) {
-             audioEngine.pause(); // pause until we reach offset
-          }
-          setCurrentTick(nextTickOffline);
-        } else {
-          // Time to play audio!
-          if (!audioEngine.getIsPlaying()) {
-             // We just crossed the threshold, play audio
-             const targetAudioTime = chartTimeOffline - audioOffset;
-             audioEngine.seek(targetAudioTime);
-             audioEngine.play();
-          }
-          // High-precision sync with AudioEngine clock
-          const currentTime = audioEngine.getCurrentTime();
-          const calculatedTick = secondsToTick(currentTime + audioOffset, bpms, ticksPerBeat);
-          setCurrentTick(calculatedTick);
-        }
-      } else {
-        // Fallback to simulated offline clock
-        setCurrentTick(nextTickOffline);
-      }
-    }, 16);
-
-    return () => clearInterval(interval);
-  }, [isPlaying, bpms, ticksPerBeat, setCurrentTick]);
+    if (wasPlayingRef.current && !isPlaying) {
+      setCurrentTick(Math.round(liveTickRef.current));
+    }
+    wasPlayingRef.current = isPlaying;
+  }, [isPlaying, setCurrentTick]);
 
   const ensureDragHistoryCommitted = () => {
     if (pendingHistorySnapshotRef.current) {
@@ -1504,6 +1719,59 @@ export const ChartCanvas: React.FC = () => {
                       : 'crosshair'
         }}
       />
+
+      {(selectedNoteIds.size > 0 || clipboardNotes.length > 0) && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 bg-zinc-900/95 border border-zinc-700 rounded-full px-3 py-1.5 shadow-xl text-[11px] text-zinc-200 backdrop-blur-sm">
+          {selectedNoteIds.size > 0 && (
+            <>
+              <span className="font-mono font-bold text-blue-400 mr-1">
+                {selectedNoteIds.size} sel.
+              </span>
+              <button
+                type="button"
+                onClick={handleCopySelection}
+                className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-semibold transition-colors cursor-pointer"
+                title="Copiar selección (Ctrl+C)"
+              >
+                Copiar
+              </button>
+              <button
+                type="button"
+                onClick={handleQuantizeSelection}
+                className="px-2 py-0.5 rounded bg-purple-950/60 hover:bg-purple-700 text-purple-300 hover:text-white border border-purple-700/40 font-semibold transition-colors cursor-pointer"
+                title="Cuantizar selección al grid actual (K)"
+              >
+                Cuantizar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  pushHistory();
+                  useChartStore.setState((state) => ({
+                    notes: state.notes.filter((n) => !selectedNoteIds.has(n.id)),
+                    hasUnsavedChanges: true,
+                  }));
+                  setSelectedNoteIds(new Set());
+                }}
+                className="px-2 py-0.5 rounded bg-rose-950/50 hover:bg-rose-700 text-rose-300 hover:text-white border border-rose-800/40 font-semibold transition-colors cursor-pointer"
+                title="Eliminar selección (Del)"
+              >
+                Borrar
+              </button>
+            </>
+          )}
+          {clipboardNotes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => handlePasteAt(currentTick)}
+              className="px-2 py-0.5 rounded bg-emerald-950/50 hover:bg-emerald-700 text-emerald-300 hover:text-white border border-emerald-700/40 font-semibold transition-colors cursor-pointer"
+              title="Pegar en el playhead actual (Ctrl+V)"
+            >
+              Pegar ({clipboardNotes.length})
+            </button>
+          )}
+        </div>
+      )}
 
       {editingNoteId && (
         <input

@@ -67,4 +67,21 @@ describe('chartExporter', () => {
     expect(ini).toContain('name = Test "Song" Title');
     expect(ini).toContain('diff_guitar = 4');
   });
+
+  it('serializes custom and mid-song Time Signatures in [SyncTrack]', () => {
+    const chart = exportToChartFile(
+      [],
+      [{ tick: 0, bpm: 120 }],
+      baseMeta,
+      'expert',
+      192,
+      [
+        { tick: 0, numerator: 3, denominator: 4 },
+        { tick: 1152, numerator: 6, denominator: 8 },
+      ]
+    );
+
+    expect(chart).toContain('  0 = TS 3');
+    expect(chart).toContain('  1152 = TS 6 3');
+  });
 });

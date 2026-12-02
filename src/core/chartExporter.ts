@@ -1,5 +1,11 @@
 import type { Note } from '../store/useChartStore';
-import { BPMChange, normalizeBPMs, tickToSeconds } from './utils/timeUtils';
+import {
+  BPMChange,
+  TimeSignatureChange,
+  normalizeBPMs,
+  normalizeTimeSignatures,
+  tickToSeconds,
+} from './utils/timeUtils';
 
 export interface ChartMetadata {
   name: string;
@@ -42,9 +48,11 @@ export function exportToChartFile(
   bpmOrBpms: number | BPMChange[],
   activeMeta: ChartMetadata,
   activeDifficulty: Difficulty = 'expert',
-  resolution: number = 192
+  resolution: number = 192,
+  timeSignatures?: TimeSignatureChange[]
 ): string {
   const bpmsList = resolveBpmsList(bpmOrBpms);
+  const tsList = normalizeTimeSignatures(timeSignatures);
   const audioOffset = activeMeta.offset || 0;
 
   let output = `[Song]
@@ -64,11 +72,18 @@ export function exportToChartFile(
   SyncTrack = 0
 }
 `;
-  output += `[SyncTrack]\n{\n  0 = TS 4\n`;
-  bpmsList.forEach((b) => {
-    output += `  ${b.tick} = B ${Math.round(b.bpm * 1000)}\n`;
+  const syncLines: Array<{ tick: number; order: number; line: string }> = [];
+  tsList.forEach((ts) => {
+    const denomExp = Math.round(Math.log2(ts.denominator));
+    const tsText = denomExp === 2 ? `TS ${ts.numerator}` : `TS ${ts.numerator} ${denomExp}`;
+    syncLines.push({ tick: ts.tick, order: 0, line: `  ${ts.tick} = ${tsText}` });
   });
-  output += `}\n`;
+  bpmsList.forEach((b) => {
+    syncLines.push({ tick: b.tick, order: 1, line: `  ${b.tick} = B ${Math.round(b.bpm * 1000)}` });
+  });
+  syncLines.sort((a, b) => a.tick - b.tick || a.order - b.order);
+
+  output += `[SyncTrack]\n{\n${syncLines.map((s) => s.line).join('\n')}\n}\n`;
 
   // 1. Serialize Vocals inside Events track as Clone Hero standard lyrics
   let vocalNotes = notesList.filter(

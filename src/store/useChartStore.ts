@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { audioEngine } from '../core/audio/audioEngine';
+import { clearDraftFromStorage, isDraftTemporary, loadDraftFromStorage, saveDraftToStorage } from '../core/autosave';
 import type { AuthUser } from '../core/api';
 import type { ChartSection } from '../core/chartExporter';
 import { generateLowerDifficulties } from '../core/chartHelpers';
@@ -90,11 +91,18 @@ interface ChartState {
   vocalsVolume: number;
   backingVolume: number;
   isStemsLoaded: boolean;
+  sessionEpoch: number;
   processingJobId: string | null;
   processingStatus: 'idle' | 'processing' | 'completed' | 'failed';
   masterAssetId: string | null;
   masterAssetFile: File | null;
   authUser: AuthUser | null;
+  draftOwner: string | null;
+  authNotice: string;
+  draftStorageFailed: boolean;
+  lastDraft: { json: string; projectId: string | null; title: string | null } | null;
+  restoreWorkspace: (user: AuthUser | null, initial?: boolean, copyGuest?: boolean) => void;
+  persistDraft: () => boolean;
   activeCloudProjectId: string | null;
   activeCloudProjectTitle: string | null;
   isAuthModalOpen: boolean;
@@ -194,6 +202,7 @@ interface ChartState {
   setAuthModalOpen: (open: boolean) => void;
 
   // Project Save/Load
+  newProject: () => void;
   exportProject: () => string;
   loadProject: (jsonStr: string) => boolean;
   loadStemFile: (stem: string, file: File) => void;
@@ -214,17 +223,19 @@ const RESET_SESSION_MEDIA_STATE = {
   currentTick: 0,
 };
 
-export const useChartStore = create<ChartState>((set, get) => ({
+const UNTITLED = 'Sin título';
+
+export const useChartStore = create<ChartState>((set, get, api) => ({
   notes: [],
   bpm: 120,
   bpms: [{ tick: 0, bpm: 120 }],
   timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
   sections: [],
   ticksPerBeat: 192,
-  songName: 'demo_song.wav',
+  songName: UNTITLED,
   audioFile: null,
   metadata: {
-    name: 'demo_song',
+    name: UNTITLED,
     artist: 'Unknown Artist',
     album: 'Unknown Album',
     charter: 'Mooncharts Pro',
@@ -267,11 +278,16 @@ export const useChartStore = create<ChartState>((set, get) => ({
   vocalsVolume: 0.8,
   backingVolume: 0.8,
   isStemsLoaded: false,
+  sessionEpoch: 0,
   processingJobId: null,
   processingStatus: 'idle',
   masterAssetId: null,
   masterAssetFile: null,
   authUser: null,
+  draftOwner: null,
+  authNotice: '',
+  draftStorageFailed: false,
+  lastDraft: null,
   activeCloudProjectId: null,
   activeCloudProjectTitle: null,
   isAuthModalOpen: false,
@@ -293,7 +309,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
   toggleClap: () => set((state) => ({ clapEnabled: !state.clapEnabled })),
   markSaved: (timestamp = Date.now()) => set({ hasUnsavedChanges: false, lastSavedAt: timestamp }),
   setZoomX: (val) => set({ zoomX: Math.max(0.5, Math.min(2.5, val)) }),
-  setZoomY: (val) => set({ zoomY: Math.max(0.2, Math.min(4.0, val)) }),
+  setZoomY: (val) => set({ zoomY: Math.max(0.2, Math.min(6.0, val)) }),
   setBpm: (val) => {
     if (!Number.isFinite(val)) return;
     const clamped = Math.max(20, Math.min(400, Math.round(val * 10) / 10));
@@ -305,7 +321,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
       return { bpm: clamped, bpms: nextBpms, hasUnsavedChanges: true };
     });
   },
-  setQuantization: (val) => set({ quantization: val }),
+  setQuantization: (val) => set({ quantization: val, hasUnsavedChanges: true }),
   setSelectedTool: (tool) => set({ selectedTool: tool }),
   setActiveInstrument: (inst) => set({ activeInstrument: inst }),
   setActiveDifficulty: (diff) => set({ activeDifficulty: diff }),
@@ -330,15 +346,17 @@ export const useChartStore = create<ChartState>((set, get) => ({
     }));
   },
   setAudioFile: (file) => {
-    const cleanName = file ? file.name.replace(/\.[^/.]+$/, "") : 'demo_song';
+    const cleanName = file ? file.name.replace(/\.[^/.]+$/, "") : UNTITLED;
     set((state) => ({ 
       audioFile: file, 
-      songName: file ? file.name : 'demo_song.wav',
+      songName: file ? file.name : UNTITLED,
       masterAssetId: null,
       masterAssetFile: null,
       processingJobId: null,
       processingStatus: 'idle',
       isStemsLoaded: false,
+      aiSuggestions: [],
+      sessionEpoch: state.sessionEpoch + 1,
       metadata: { ...state.metadata, name: cleanName },
       hasUnsavedChanges: true,
     }));
@@ -597,6 +615,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
 
       return {
         ...RESET_SESSION_MEDIA_STATE,
+        sessionEpoch: state.sessionEpoch + 1,
         notes: data.notes,
         bpm: clampedBpms[0].bpm,
         bpms: clampedBpms,
@@ -607,6 +626,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
         lyricsText: incomingLyrics,
         activeInstrument: fallbackNote ? fallbackNote.instrument : state.activeInstrument,
         activeDifficulty: fallbackNote ? fallbackNote.difficulty : state.activeDifficulty,
+        aiSuggestions: [],
         validationWarnings: [],
         historyPast: [],
         historyFuture: [],
@@ -647,13 +667,14 @@ export const useChartStore = create<ChartState>((set, get) => ({
   // --- AI Actions ---
   setProcessingJob: (jobId, status) => set({ processingJobId: jobId, processingStatus: status }),
   setMasterAsset: (file, assetId) => set({ masterAssetFile: file, masterAssetId: assetId }),
-  setSuggestions: (suggestions) => set({ aiSuggestions: suggestions }),
+  setSuggestions: (suggestions) => set({ aiSuggestions: suggestions, hasUnsavedChanges: true }),
   setWarnings: (warnings) => set({ validationWarnings: warnings }),
   dismissAISuggestion: (id) =>
     set((state) => ({
       aiSuggestions: state.aiSuggestions.filter((s) => s.id !== id),
+      hasUnsavedChanges: true,
     })),
-  clearSuggestions: () => set({ aiSuggestions: [] }),
+  clearSuggestions: () => set({ aiSuggestions: [], hasUnsavedChanges: true }),
   acceptAISuggestion: (id) => {
     const suggestion = get().aiSuggestions.find(s => s.id === id);
     if (!suggestion) return;
@@ -750,12 +771,69 @@ export const useChartStore = create<ChartState>((set, get) => ({
   },
 
   // --- Cloud & Auth Actions ---
-  setAuthUser: (user) => set({ authUser: user }),
+  persistDraft: () => {
+    const s = get();
+    const json = s.exportProject();
+    const projectId = s.activeCloudProjectId;
+    const title = s.activeCloudProjectTitle;
+    if (!s.draftStorageFailed && s.lastDraft?.json === json && s.lastDraft.projectId === projectId && s.lastDraft.title === title) return true;
+    const saved = saveDraftToStorage(json, Date.now(), s.draftOwner, { projectId, projectTitle: title });
+    if (saved) set({ lastDraft: { json, projectId, title }, draftStorageFailed: false });
+    else if (!s.draftStorageFailed) set({ draftStorageFailed: true });
+    return saved;
+  },
+  restoreWorkspace: (user, initial = false, copyGuest = false) => {
+    const old = get();
+    const owner = user?.id ?? null;
+    if (!initial && owner === old.draftOwner) {
+      set({ authUser: user, authNotice: '', isAuthModalOpen: old.isAuthModalOpen });
+      return;
+    }
+    if (!initial && (old.hasUnsavedChanges || old.activeCloudProjectId || old.notes.length)) old.persistDraft();
+    if (copyGuest && !old.draftOwner && user) {
+      set({ authUser: user, draftOwner: owner, lastDraft: null, authNotice: '', activeCloudProjectId: null, activeCloudProjectTitle: null,
+        sessionEpoch: old.sessionEpoch + 1, hasUnsavedChanges: true });
+      get().persistDraft();
+      return;
+    }
+    const draft = loadDraftFromStorage(owner);
+    audioEngine.clearMedia?.();
+    set({ ...api.getInitialState(), authUser: user, draftOwner: owner, sessionEpoch: old.sessionEpoch + 1,
+      isAuthModalOpen: old.isAuthModalOpen });
+    if (draft && get().loadProject(draft.projectJson)) {
+      set({ hasUnsavedChanges: true, activeCloudProjectId: owner ? draft.projectId ?? null : null,
+        activeCloudProjectTitle: owner ? draft.projectTitle ?? null : null,
+        draftStorageFailed: isDraftTemporary(owner),
+        lastDraft: isDraftTemporary(owner) ? null : { json: get().exportProject(), projectId: owner ? draft.projectId ?? null : null,
+          title: owner ? draft.projectTitle ?? null : null } });
+    }
+  },
+  setAuthUser: (user) => {
+    if (user) get().restoreWorkspace(user);
+    else set({ authUser: null });
+  },
   setActiveCloudProject: (id, title = null) =>
     set({ activeCloudProjectId: id, activeCloudProjectTitle: title }),
   setAuthModalOpen: (open) => set({ isAuthModalOpen: open }),
 
   // --- Project Save/Load ---
+  newProject: () => {
+    audioEngine.clearMedia();
+    clearDraftFromStorage(get().draftOwner);
+    set(state => ({
+      ...api.getInitialState(),
+      authUser: state.authUser,
+      draftOwner: state.draftOwner,
+      sessionEpoch: state.sessionEpoch + 1,
+      playbackSpeed: state.playbackSpeed,
+      songVolume: state.songVolume,
+      guitarVolume: state.guitarVolume,
+      bassVolume: state.bassVolume,
+      drumsVolume: state.drumsVolume,
+      vocalsVolume: state.vocalsVolume,
+      backingVolume: state.backingVolume,
+    }));
+  },
   exportProject: () => {
     const state = get();
     // We explicitly extract what we want to save
@@ -799,15 +877,16 @@ export const useChartStore = create<ChartState>((set, get) => ({
 
       audioEngine.clearMedia?.();
 
-      set({
+      set((state) => ({
         ...RESET_SESSION_MEDIA_STATE,
+        sessionEpoch: state.sessionEpoch + 1,
         notes: parsed.notes,
         bpm: loadedBpms[0].bpm,
         bpms: loadedBpms,
         timeSignatures: loadedTimeSignatures,
         sections: Array.isArray(parsed.sections) ? parsed.sections : [],
         ticksPerBeat: parsed.ticksPerBeat || 192,
-        songName: parsed.songName || 'demo_song.wav',
+        songName: parsed.songName || parsed.metadata.name || UNTITLED,
         metadata: parsed.metadata,
         quantization: parsed.quantization || 16,
         activeInstrument: parsed.activeInstrument || 'guitar',
@@ -818,7 +897,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
         historyPast: [],
         historyFuture: [],
         hasUnsavedChanges: false,
-      });
+      }));
       return true;
     } catch (err) {
       console.error("Failed to parse project file", err);

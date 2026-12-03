@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useChartStore } from '../useChartStore';
 import { audioEngine } from '../../core/audio/audioEngine';
+import { loadDraftFromStorage, saveDraftToStorage } from '../../core/autosave';
 
 vi.mock('../../core/audio/audioEngine', () => ({
   audioEngine: {
@@ -53,6 +54,84 @@ describe('useChartStore', () => {
       useChartStore.getState().setBpm(Number.POSITIVE_INFINITY);
       expect(useChartStore.getState().bpm).toBe(132);
     });
+  });
+
+  it('starts a blank project and removes the old draft while preserving the account', () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    try {
+      const store = useChartStore.getState();
+      const user = { id: 'user1', email: 'user@example.com', role: 'user', is_active: true };
+      store.setAuthUser(user);
+      store.setActiveCloudProject('old', 'Canción anterior');
+      store.setAudioFile(new File(['audio'], 'anterior.wav'));
+      store.addNote({ tick: 192, lane: 1, duration: 48 });
+      store.setBpm(156);
+      store.setProcessingJob('old-job', 'processing');
+      store.setLyricsText('Letra anterior');
+      store.addSection(0, 'Intro');
+      store.setSuggestions([{ id: 'old', tick: 0, lane: 0, confidence: 1, reason: 'test' }]);
+      const saved = store.exportProject();
+      saveDraftToStorage(saved, Date.now(), user.id);
+      const epoch = useChartStore.getState().sessionEpoch;
+
+      store.newProject();
+      expect(audioEngine.clearMedia).toHaveBeenCalled();
+      expect(loadDraftFromStorage(user.id)).toBeNull();
+      expect(useChartStore.getState()).toMatchObject({
+        authUser: user, sessionEpoch: epoch + 1, songName: 'Sin título', metadata: { name: 'Sin título' },
+        notes: [], aiSuggestions: [], sections: [], lyricsText: '', historyPast: [], historyFuture: [],
+        bpm: 120, bpms: [{ tick: 0, bpm: 120 }], timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
+        audioFile: null, activeCloudProjectId: null, processingJobId: null, currentTick: 0,
+        isPlaying: false, hasUnsavedChanges: false,
+      });
+      store.undo();
+      expect(useChartStore.getState().notes).toEqual([]);
+      expect(store.loadProject(saved)).toBe(true);
+      expect(useChartStore.getState().notes).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('isolates guest, A and B drafts and keeps the cloud target when A authenticates again', () => {
+    const entries = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => entries.get(key) ?? null,
+      setItem: (key: string, value: string) => entries.set(key, value),
+      removeItem: (key: string) => entries.delete(key),
+    });
+    const a = { id: 'alice', email: 'a@example.com', role: 'user', is_active: true };
+    const b = { ...a, id: 'bob', email: 'b@example.com' };
+    const state = useChartStore.getState;
+    try {
+      state().restoreWorkspace(null, true);
+      state().setLyricsText('Invitado');
+      state().restoreWorkspace(a, false, true);
+      state().setLyricsText('A privado');
+      state().setActiveCloudProject('project-A', 'Proyecto A');
+      const epoch = state().sessionEpoch;
+      state().setAuthUser(null);
+      state().restoreWorkspace(a);
+      expect(state()).toMatchObject({ lyricsText: 'A privado', sessionEpoch: epoch, activeCloudProjectId: 'project-A' });
+      state().restoreWorkspace(b);
+      expect(state()).toMatchObject({ lyricsText: '', activeCloudProjectId: null, notes: [] });
+      state().setLyricsText('B privado');
+      state().restoreWorkspace(null);
+      expect(state().lyricsText).toBe('Invitado');
+      state().restoreWorkspace(a);
+      expect(state()).toMatchObject({ lyricsText: 'A privado', activeCloudProjectId: 'project-A' });
+      state().newProject();
+      expect(loadDraftFromStorage(a.id)).toBeNull();
+      expect(loadDraftFromStorage(b.id)?.projectJson).toContain('B privado');
+    } finally {
+      vi.unstubAllGlobals();
+      useChartStore.setState(useChartStore.getInitialState());
+    }
   });
 
   describe('addNote and mutual exclusion', () => {
@@ -162,6 +241,24 @@ describe('useChartStore', () => {
 
       useChartStore.getState().undo();
       expect(useChartStore.getState().notes).toHaveLength(1);
+    });
+
+    it('marks generated and discarded suggestions for autosave on a saved project', () => {
+      const state = useChartStore.getState();
+      const suggestion = { id: 'preview', tick: 0, lane: 1, confidence: 0.9, reason: 'Transient' };
+      state.markSaved();
+      state.setSuggestions([suggestion]);
+      expect(useChartStore.getState().hasUnsavedChanges).toBe(true);
+      const savedProject = state.exportProject();
+      expect(state.loadProject(savedProject)).toBe(true);
+      expect(useChartStore.getState().aiSuggestions).toEqual([suggestion]);
+      state.dismissAISuggestion(suggestion.id);
+      expect(useChartStore.getState().hasUnsavedChanges).toBe(true);
+      expect(JSON.parse(state.exportProject()).aiSuggestions).toEqual([]);
+      state.loadProject(savedProject);
+      state.clearSuggestions();
+      expect(useChartStore.getState().hasUnsavedChanges).toBe(true);
+      expect(JSON.parse(state.exportProject()).aiSuggestions).toEqual([]);
     });
 
     it('supports dismissAISuggestion, clearSuggestions, confidence filtering, and master asset caching', () => {
@@ -420,6 +517,93 @@ describe('useChartStore', () => {
       useChartStore.setState({ hasUnsavedChanges: false });
       useChartStore.getState().addSection(192, 'Verse');
       expect(useChartStore.getState().hasUnsavedChanges).toBe(true);
+      useChartStore.setState({ hasUnsavedChanges: false });
+      useChartStore.getState().setQuantization(32);
+      expect(useChartStore.getState().quantization).toBe(32);
+      expect(useChartStore.getState().hasUnsavedChanges).toBe(true);
+    });
+
+    it('clears previous aiSuggestions and bumps sessionEpoch on importChartData, loadProject, and setAudioFile', () => {
+      const initialEpoch = useChartStore.getState().sessionEpoch;
+
+      useChartStore.setState({
+        aiSuggestions: [
+          {
+            id: 'sug-1',
+            tick: 192,
+            lane: 1,
+            confidence: 0.9,
+            reason: 'Onset peak',
+            duration: 0,
+          },
+        ],
+      });
+
+      useChartStore.getState().importChartData({
+        notes: [],
+        bpm: 140,
+        bpms: [{ tick: 0, bpm: 140 }],
+        timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
+        sections: [],
+        ticksPerBeat: 192,
+        metadata: { name: 'Song B', artist: 'Artist B', charter: 'Charter' },
+        lyricsText: '',
+      });
+
+      expect(useChartStore.getState().aiSuggestions).toEqual([]);
+      const afterImportEpoch = useChartStore.getState().sessionEpoch;
+      expect(afterImportEpoch).toBeGreaterThan(initialEpoch);
+
+      useChartStore.getState().setAudioFile(new File(['audio'], 'song-b.mp3', { type: 'audio/mpeg' }));
+      const afterAudioEpoch = useChartStore.getState().sessionEpoch;
+      expect(afterAudioEpoch).toBeGreaterThan(afterImportEpoch);
+
+      const exported = useChartStore.getState().exportProject();
+      expect(useChartStore.getState().loadProject(exported)).toBe(true);
+      expect(useChartStore.getState().sessionEpoch).toBeGreaterThan(afterAudioEpoch);
+    });
+
+    it('persists and restores a 0-note draft including quantization 32 via autosave storage', () => {
+      const storage = new Map<string, string>();
+      vi.stubGlobal('localStorage', {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, v),
+        removeItem: (k: string) => storage.delete(k),
+      });
+
+      const store = useChartStore.getState();
+      store.setSongName('Draft Without Notes');
+      store.setBpm(132);
+      store.addTimeSignatureChange(0, 3, 4);
+      store.addSection(0, 'Intro');
+      store.setQuantization(32);
+
+      const exported = useChartStore.getState().exportProject();
+      expect(saveDraftToStorage(exported, 987654)).toBe(true);
+
+      // Reset editor to different state before restoring draft
+      useChartStore.getState().importChartData({
+        notes: [],
+        bpm: 120,
+        bpms: [{ tick: 0, bpm: 120 }],
+        timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
+        sections: [],
+        ticksPerBeat: 192,
+        metadata: { name: 'Clean Slate', artist: 'None', charter: 'None' },
+        lyricsText: '',
+      });
+
+      const loaded = loadDraftFromStorage();
+      expect(loaded).not.toBeNull();
+      expect(useChartStore.getState().loadProject(loaded!.projectJson)).toBe(true);
+
+      const restored = useChartStore.getState();
+      expect(restored.songName).toBe('Draft Without Notes');
+      expect(restored.quantization).toBe(32);
+      expect(restored.bpms[0].bpm).toBe(132);
+      expect(restored.timeSignatures).toContainEqual({ tick: 0, numerator: 3, denominator: 4 });
+      expect(restored.sections).toContainEqual({ tick: 0, name: 'Intro' });
+      vi.unstubAllGlobals();
     });
   });
 });

@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   calculateTrackStats,
+  computeCanvasHitTolerancePx,
   copyNotesSelection,
   findNoteAtCanvasPoint,
+  findPencilTargetNote,
   generateLowerDifficulties,
+  getGridStepTicks,
   isNoteInsideStarPower,
   mirrorSelectedNotes,
   moveSelectedNotesSafely,
   pasteNotesAtTick,
   quantizeSelectedNotes,
+  resolveTargetLane,
   shiftSelectedLanes,
 } from '../chartHelpers';
 import type { Note } from '../../store/useChartStore';
@@ -214,6 +218,114 @@ describe('chartHelpers', () => {
       // Easy folds to lanes <= 2, single notes only (no chords at tick 0)
       expect(easy.filter((n) => n.tick === 0)).toHaveLength(1);
       expect(Math.max(...easy.map((n) => n.lane))).toBeLessThanOrEqual(2);
+    });
+  });
+
+  describe('fine-grid drum rolls & canvas hit tolerance', () => {
+    const laneCount = 5;
+    const laneWidth = 55;
+    const width = 800;
+    const height = 600;
+    const getCanvasX = (lane: number, w: number) => (w - laneCount * laneWidth) / 2 + lane * laneWidth;
+    const tickToY = (tick: number, h: number) => h * 0.8 - tick;
+
+    it('scales hit tolerance below adjacent 1/32 and 1/64 grid spacing and picks nearest note', () => {
+      expect(getGridStepTicks(192, 32)).toBe(24);
+      expect(getGridStepTicks(192, 64)).toBe(12);
+
+      const tol32 = computeCanvasHitTolerancePx({ ticksPerBeat: 192, quantization: 32, zoomY: 1, snapToGrid: true });
+      const tol64 = computeCanvasHitTolerancePx({ ticksPerBeat: 192, quantization: 64, zoomY: 1, snapToGrid: true });
+      expect(tol32).toBeLessThan(12);
+      expect(tol64).toBeLessThan(6);
+
+      const n0 = makeNote({ id: 'r0', tick: 0, lane: 1, instrument: 'drums' });
+      const n1 = makeNote({ id: 'r1', tick: 12, lane: 1, instrument: 'drums' });
+      const laneCenterX = getCanvasX(1, width) + laneWidth / 2;
+
+      const hitSecond = findNoteAtCanvasPoint({
+        x: laneCenterX,
+        y: tickToY(12, height) + 2,
+        visibleNotes: [n0, n1],
+        canvasWidth: width,
+        canvasHeight: height,
+        laneCount,
+        laneWidth,
+        tickToY,
+        getCanvasX,
+        tolerancePx: tol64,
+      });
+      expect(hitSecond?.id).toBe('r1');
+    });
+
+    it('allows placing 1/32, 1/64, freehand drum rolls and pads on kick ticks without hijacking sustain', () => {
+      const kickAt0 = makeNote({ id: 'k0', tick: 0, lane: 0, instrument: 'drums', type: 'kick_pedal' });
+      const snareAt0 = makeNote({ id: 's0', tick: 0, lane: 1, instrument: 'drums', type: 'strum' });
+      const guitarSustain = makeNote({ id: 'g0', tick: 0, lane: 2, instrument: 'guitar', duration: 192 });
+
+      // Drum pad at tick 0 must not be blocked by kick pedal at tick 0
+      const padTargetLane = resolveTargetLane({ hoveredLane: 1, activeInstrument: 'drums', activeNoteType: 'strum' });
+      expect(
+        findPencilTargetNote({
+          visibleNotes: [kickAt0],
+          hoveredTick: 0,
+          targetLane: padTargetLane,
+          activeInstrument: 'drums',
+          ticksPerBeat: 192,
+          quantization: 32,
+          snapToGrid: true,
+        })
+      ).toBeUndefined();
+
+      // 1/32 (tick 24) and 1/64 (tick 12) drum roll hits in the same lane must NOT be intercepted
+      expect(
+        findPencilTargetNote({
+          visibleNotes: [snareAt0],
+          hoveredTick: 24,
+          targetLane: 1,
+          activeInstrument: 'drums',
+          ticksPerBeat: 192,
+          quantization: 32,
+          snapToGrid: true,
+        })
+      ).toBeUndefined();
+
+      expect(
+        findPencilTargetNote({
+          visibleNotes: [snareAt0],
+          hoveredTick: 12,
+          targetLane: 1,
+          activeInstrument: 'drums',
+          ticksPerBeat: 192,
+          quantization: 64,
+          snapToGrid: true,
+        })
+      ).toBeUndefined();
+
+      // Unquantized freehand hit 8 ticks away must place a new note
+      expect(
+        findPencilTargetNote({
+          visibleNotes: [snareAt0],
+          hoveredTick: 8,
+          targetLane: 1,
+          activeInstrument: 'drums',
+          ticksPerBeat: 192,
+          quantization: 16,
+          snapToGrid: false,
+        })
+      ).toBeUndefined();
+
+      // Clicking exact head or guitar sustain tail still selects existing note
+      expect(
+        findPencilTargetNote({
+          visibleNotes: [guitarSustain],
+          hoveredTick: 96,
+          targetLane: 2,
+          activeInstrument: 'guitar',
+          ticksPerBeat: 192,
+          quantization: 32,
+          snapToGrid: true,
+        })?.id
+      ).toBe('g0');
     });
   });
 });

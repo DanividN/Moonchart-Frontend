@@ -6,6 +6,7 @@ import { computeWaveformEnvelope, WaveformEnvelope } from './waveform';
 import { BPMChange } from '../utils/timeUtils';
 
 class AudioEngine {
+  private mediaRevision = 0;
   private ctx: AudioContext | null = null;
   private audio: HTMLAudioElement | null = null;
   private masterFile: File | null = null;
@@ -87,6 +88,7 @@ class AudioEngine {
   }
 
   public clearMedia() {
+    this.mediaRevision++;
     this.pause();
     this.clearStems();
 
@@ -108,6 +110,7 @@ class AudioEngine {
   }
 
   public setFile(file: File) {
+    const revision = ++this.mediaRevision;
     this.initContext();
     this.clearStems();
     this.masterFile = file;
@@ -131,7 +134,9 @@ class AudioEngine {
         if (this.ctx && this.ctx.state === 'suspended') {
           await this.ctx.resume();
         }
-        this.decodedBuffer = await this.ctx!.decodeAudioData(arrayBuffer);
+        const buffer = await this.ctx!.decodeAudioData(arrayBuffer);
+        if (revision !== this.mediaRevision) return;
+        this.decodedBuffer = buffer;
         this.updateWaveformFromBuffer(this.decodedBuffer);
         console.log("Decoded audio successfully for precision transient analysis. Duration:", this.decodedBuffer.duration);
         this.generateWaveformPeaks();
@@ -207,6 +212,7 @@ class AudioEngine {
     ticksPerBeat: number,
     instrument: string = 'guitar'
   ): Promise<AISuggestion[]> {
+    const revision = this.mediaRevision;
     this.initContext();
     if (this.ctx && this.ctx.state === 'suspended') {
       await this.ctx.resume();
@@ -218,7 +224,7 @@ class AudioEngine {
     } else {
       const arrayBuffer = await file.arrayBuffer();
       buffer = await this.ctx!.decodeAudioData(arrayBuffer);
-      if (file === this.masterFile) {
+      if (file === this.masterFile && revision === this.mediaRevision) {
         this.decodedBuffer = buffer;
         this.updateWaveformFromBuffer(buffer);
       }
@@ -235,7 +241,8 @@ class AudioEngine {
     return results;
   }
 
-  public async loadStemsFromBackend(jobId: string) {
+  public async loadStemsFromBackend(jobId: string): Promise<ArrayBuffer | null> {
+    const revision = ++this.mediaRevision;
     this.initContext();
     this.clearStems();
     
@@ -250,12 +257,18 @@ class AudioEngine {
     }
 
     const stemNames = ['vocals', 'guitar', 'bass', 'drums', 'backing', 'song'];
+    let songBuffer: ArrayBuffer | null = null;
     
     for (const name of stemNames) {
       try {
         console.log(`Loading stem: ${name} for job: ${jobId}...`);
         const arrayBuffer = await APIClient.downloadStem(jobId, name);
+        if (revision !== this.mediaRevision) return null;
+        if (name === 'song') {
+          songBuffer = arrayBuffer.slice(0);
+        }
         const audioBuffer = await this.ctx!.decodeAudioData(arrayBuffer);
+        if (revision !== this.mediaRevision) return null;
         
         const key = name === 'vocals' ? 'vocals' : (name === 'song' ? 'song' : name);
         this.stems[key] = { buffer: audioBuffer, source: null };
@@ -263,12 +276,15 @@ class AudioEngine {
           this.updateWaveformFromBuffer(audioBuffer);
         }
       } catch (err) {
+        if (revision !== this.mediaRevision) return null;
         console.warn(`Could not load stem ${name}:`, err);
       }
     }
+    return songBuffer;
   }
 
   public async setStemFile(stem: string, file: File) {
+    const revision = this.mediaRevision;
     this.initContext();
     if (this.ctx && this.ctx.state === 'suspended') {
       await this.ctx.resume();
@@ -278,6 +294,7 @@ class AudioEngine {
       try {
         const arrayBuffer = fileReader.result as ArrayBuffer;
         const audioBuffer = await this.ctx!.decodeAudioData(arrayBuffer);
+        if (revision !== this.mediaRevision) return;
         
         // Stop currently playing stem if any
         if (this.stems[stem] && this.stems[stem]!.source) {

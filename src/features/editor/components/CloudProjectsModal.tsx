@@ -3,9 +3,10 @@ import {
   Cloud, LogOut, User, Lock, Mail, Plus, Trash2,
   FolderOpen, RefreshCw, X, AlertCircle, CheckCircle2
 } from 'lucide-react';
-import { APIClient, AuthenticationError, CloudProject } from '../../../core/api';
+import { APIClient, CloudProject } from '../../../core/api';
 import { useChartStore } from '../../../store/useChartStore';
-import { saveDraftToStorage } from '../../../core/autosave';
+import { loadDraftFromStorage, LEGACY_DRAFT_KEY } from '../../../core/autosave';
+import { AccountControls } from './AccountControls';
 
 interface CloudProjectsModalProps {
   isOpen: boolean;
@@ -15,11 +16,13 @@ interface CloudProjectsModalProps {
 export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, onClose }) => {
   const {
     authUser,
+    authNotice,
+    draftOwner,
     activeCloudProjectId,
     activeCloudProjectTitle,
     metadata,
     bpms,
-    setAuthUser,
+    restoreWorkspace,
     setActiveCloudProject,
     markSaved,
   } = useChartStore();
@@ -43,14 +46,11 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
       const list = await APIClient.listProjects();
       setProjects(list);
     } catch (err) {
-      if (err instanceof AuthenticationError) {
-        setAuthUser(null);
-      }
       setProjectsError(err instanceof Error ? err.message : 'Error al cargar proyectos');
     } finally {
       setIsLoadingProjects(false);
     }
-  }, [setAuthUser]);
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -89,7 +89,11 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
         await APIClient.register(trimmedEmail, password);
       }
       const user = await APIClient.login(trimmedEmail, password);
-      setAuthUser(user);
+      const old = useChartStore.getState();
+      const hasGuestWork = old.hasUnsavedChanges || old.notes.length > 0 || !!old.audioFile;
+      const copyGuest = !old.draftOwner && hasGuestWork && !loadDraftFromStorage(user.id)
+        && window.confirm('¿Quieres copiar el proyecto de invitado a tu cuenta? Cancelar abre tu espacio personal.');
+      restoreWorkspace(user, false, copyGuest);
       setPassword('');
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'No se pudo autenticar');
@@ -98,21 +102,23 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
     }
   };
 
-  const handleLogout = () => {
-    APIClient.logout();
-    setAuthUser(null);
-    setActiveCloudProject(null);
-    setProjects([]);
+  const handleLogout = async () => {
+    try {
+      await APIClient.accountAction('logout');
+      restoreWorkspace(null);
+    } catch (err) { setProjectsError(err instanceof Error ? err.message : 'No se pudo cerrar la sesión.'); }
   };
 
   const buildChartPayload = () => {
-    const jsonStr = useChartStore.getState().exportProject();
-    saveDraftToStorage(jsonStr);
+    const state = useChartStore.getState();
+    state.persistDraft();
+    const jsonStr = state.exportProject();
     return JSON.parse(jsonStr) as Record<string, unknown>;
   };
 
   const handleSaveCloud = async (asNew: boolean) => {
     if (isSavingCloud) return;
+    const epoch = useChartStore.getState().sessionEpoch;
     setIsSavingCloud(true);
     setProjectsError(null);
     setStatusMessage(null);
@@ -130,6 +136,7 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
           bpm_base: bpmBase,
           chart_data: chartData,
         });
+        if (useChartStore.getState().sessionEpoch !== epoch) return;
         setActiveCloudProject(updated.id, updated.title);
         setStatusMessage(`Proyecto "${updated.title}" actualizado en PostgreSQL.`);
       } else {
@@ -139,10 +146,12 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
           bpm_base: bpmBase,
           chart_data: chartData,
         });
+        if (useChartStore.getState().sessionEpoch !== epoch) return;
         setActiveCloudProject(created.id, created.title);
         setStatusMessage(`Proyecto "${created.title}" guardado en PostgreSQL.`);
       }
 
+      useChartStore.getState().persistDraft();
       markSaved();
       await fetchProjects();
     } catch (err) {
@@ -160,6 +169,7 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
     const ok = useChartStore.getState().loadProject(JSON.stringify(proj.chart_data));
     if (ok) {
       setActiveCloudProject(proj.id, proj.title);
+      useChartStore.getState().persistDraft();
       onClose();
     } else {
       setProjectsError('No se pudo cargar el formato de chart de este proyecto.');
@@ -190,6 +200,7 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
           </div>
           <button
             onClick={onClose}
+            aria-label="Cerrar cuenta y proyectos"
             className="text-dark-muted hover:text-dark-text p-1 hover:bg-zinc-800 rounded transition-colors cursor-pointer"
           >
             <X size={16} />
@@ -197,6 +208,21 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
         </div>
 
         <div className="p-5 overflow-y-auto space-y-4">
+          {authNotice && <p role="status" className="text-sm text-amber-200">{authNotice}</p>}
+          {!authUser && draftOwner && <button className="text-xs text-blue-300" onClick={() => restoreWorkspace(null)}>
+            Abrir el espacio de invitado
+          </button>}
+          <AccountControls user={authUser} />
+          {loadDraftFromStorage(null, true) && <button className="text-xs text-amber-300" onClick={() => {
+            if (!window.confirm('¿Recuperar en este espacio el borrador de la versión anterior? Reemplazará el chart abierto.')) return;
+            const legacy = loadDraftFromStorage(null, true);
+            const state = useChartStore.getState();
+            if (legacy && state.loadProject(legacy.projectJson) && state.persistDraft()) {
+              localStorage.removeItem(LEGACY_DRAFT_KEY);
+              useChartStore.setState({ hasUnsavedChanges: true });
+              onClose();
+            }
+          }}>Recuperar borrador anterior de este navegador</button>}
           {!authUser ? (
             <>
               <div className="flex bg-zinc-900 p-1 rounded-lg border border-dark-border">
@@ -228,10 +254,12 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
 
               <form onSubmit={handleAuthSubmit} className="space-y-3">
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-dark-muted uppercase">Correo Electrónico</label>
+                  <label htmlFor="login-email" className="text-[10px] font-bold text-dark-muted uppercase">Correo Electrónico</label>
                   <div className="relative">
                     <Mail size={13} className="absolute left-3 top-2.5 text-dark-muted" />
                     <input
+                      id="login-email"
+                      autoComplete="username"
                       type="email"
                       required
                       value={email}
@@ -243,10 +271,12 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-dark-muted uppercase">Contraseña (mín. 8 caracteres)</label>
+                  <label htmlFor="login-password" className="text-[10px] font-bold text-dark-muted uppercase">Contraseña (mín. 8 caracteres)</label>
                   <div className="relative">
                     <Lock size={13} className="absolute left-3 top-2.5 text-dark-muted" />
                     <input
+                      id="login-password"
+                      autoComplete={authTab === 'register' ? 'new-password' : 'current-password'}
                       type="password"
                       required
                       minLength={8}
@@ -273,7 +303,7 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
                   {isSubmittingAuth
                     ? 'Procesando...'
                     : authTab === 'login'
-                      ? 'Entrar y Conectar con FastAPI'
+                      ? 'Iniciar sesión'
                       : 'Registrarme y Entrar'}
                 </button>
               </form>

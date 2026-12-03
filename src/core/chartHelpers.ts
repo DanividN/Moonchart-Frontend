@@ -102,7 +102,87 @@ export function moveSelectedNotesSafely(
 }
 
 /**
- * Hit-tests visible notes against canvas pixel coordinates (`x`, `y`).
+ * Returns the tick interval for the active beat resolution and quantization denominator.
+ */
+export function getGridStepTicks(ticksPerBeat: number, quantization: number): number {
+  return Math.max(1, Math.round(ticksPerBeat / Math.max(1, quantization / 4)));
+}
+
+/**
+ * Scales canvas jewel hit tolerance so adjacent fine grid lines (1/32, 1/48, 1/64)
+ * never get hijacked by a neighboring note.
+ */
+export function computeCanvasHitTolerancePx(params: {
+  ticksPerBeat: number;
+  quantization: number;
+  zoomY: number;
+  snapToGrid: boolean;
+  maxTolerancePx?: number;
+}): number {
+  const { ticksPerBeat, quantization, zoomY, snapToGrid, maxTolerancePx = 20 } = params;
+  if (!snapToGrid) {
+    return Math.max(4, Math.min(maxTolerancePx, 10 * zoomY));
+  }
+  const stepPx = getGridStepTicks(ticksPerBeat, quantization) * zoomY;
+  return Math.max(4, Math.min(maxTolerancePx, stepPx * 0.45));
+}
+
+/**
+ * Resolves the canonical lane where a Pencil click will land for the active instrument and note type.
+ */
+export function resolveTargetLane(params: {
+  hoveredLane: number;
+  activeInstrument: Note['instrument'];
+  activeNoteType: NonNullable<Note['type']>;
+}): number {
+  const { hoveredLane, activeInstrument, activeNoteType } = params;
+  if (activeNoteType === 'open') return 7;
+  if (activeInstrument === 'drums') {
+    if (activeNoteType === 'kick_pedal') return 0;
+    if (hoveredLane === 0) return 1;
+  }
+  return hoveredLane;
+}
+
+/**
+ * Finds an existing note on the target slot (exact tick head or active sustain tail) so fine-grid
+ * rolls (1/24, 1/32, 1/48, 1/64) place adjacent notes instead of grabbing previous ones.
+ */
+export function findPencilTargetNote(params: {
+  visibleNotes: Note[];
+  hoveredTick: number;
+  targetLane: number;
+  activeInstrument: Note['instrument'];
+  ticksPerBeat: number;
+  quantization: number;
+  snapToGrid: boolean;
+}): Note | undefined {
+  const { visibleNotes, hoveredTick, targetLane, activeInstrument, ticksPerBeat, quantization, snapToGrid } = params;
+  const stepTicks = getGridStepTicks(ticksPerBeat, quantization);
+  const headTickTolerance = snapToGrid ? 0 : Math.max(2, Math.round(ticksPerBeat / 48));
+  const tailTickTolerance = snapToGrid ? Math.max(1, Math.floor(stepTicks / 2)) : headTickTolerance;
+
+  return visibleNotes.find((n) => {
+    const sameLane =
+      activeInstrument === 'vocals' ||
+      n.lane === targetLane ||
+      (targetLane === 7 && n.lane !== 7 && Math.abs(n.tick - hoveredTick) <= headTickTolerance) ||
+      (n.lane === 7 && Math.abs(n.tick - hoveredTick) <= headTickTolerance);
+    if (!sameLane) return false;
+
+    if (Math.abs(n.tick - hoveredTick) <= headTickTolerance) {
+      return true;
+    }
+    return (
+      n.duration > 0 &&
+      hoveredTick > n.tick + headTickTolerance &&
+      hoveredTick <= n.tick + n.duration + tailTickTolerance
+    );
+  });
+}
+
+/**
+ * Hit-tests visible notes against canvas pixel coordinates (`x`, `y`), picking the closest match.
  */
 export function findNoteAtCanvasPoint(params: {
   x: number;
@@ -132,12 +212,19 @@ export function findNoteAtCanvasPoint(params: {
   const totalHighwayWidth = laneCount * laneWidth;
   const startX = (canvasWidth - totalHighwayWidth) / 2;
 
-  return visibleNotes.find((note) => {
+  let bestNote: Note | undefined;
+  let bestDist = Infinity;
+
+  for (const note of visibleNotes) {
     const noteY = tickToY(note.tick, canvasHeight);
     if (note.lane === 7 || note.type === 'kick_pedal' || (note.instrument === 'drums' && note.lane === 0)) {
       const withinHighwayX = x >= startX && x <= startX + totalHighwayWidth;
-      const withinY = Math.abs(y - noteY) < Math.min(14, tolerancePx);
-      return withinHighwayX && withinY;
+      const distY = Math.abs(y - noteY);
+      if (withinHighwayX && distY < Math.min(14, tolerancePx) && distY < bestDist) {
+        bestDist = distY;
+        bestNote = note;
+      }
+      continue;
     }
 
     const noteX =
@@ -147,11 +234,22 @@ export function findNoteAtCanvasPoint(params: {
 
     const hitRadius = note.instrument === 'vocals' ? Math.max(tolerancePx, 28) : tolerancePx;
     if (note.instrument === 'vocals') {
-      return Math.abs(x - noteX) <= hitRadius && Math.abs(y - noteY) <= 14;
+      const distY = Math.abs(y - noteY);
+      if (Math.abs(x - noteX) <= hitRadius && distY <= Math.min(14, Math.max(6, tolerancePx)) && distY < bestDist) {
+        bestDist = distY;
+        bestNote = note;
+      }
+      continue;
     }
 
-    return Math.hypot(x - noteX, y - noteY) < tolerancePx;
-  });
+    const dist = Math.hypot(x - noteX, y - noteY);
+    if (dist < tolerancePx && dist < bestDist) {
+      bestDist = dist;
+      bestNote = note;
+    }
+  }
+
+  return bestNote;
 }
 
 export interface ClipboardNote {

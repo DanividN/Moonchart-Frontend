@@ -2,17 +2,22 @@ import React, { useRef, useEffect, useState } from 'react';
 import Swal from 'sweetalert2';
 import { Note, useChartStore } from '../../../store/useChartStore';
 import { audioEngine } from '../../../core/audio/audioEngine';
+import { buildKaraokePhrases } from '../../../core/karaoke';
 import type { WaveformEnvelope } from '../../../core/audio/waveform';
 import {
   calculateTrackStats,
   ClipboardNote,
+  computeCanvasHitTolerancePx,
   copyNotesSelection,
   findNoteAtCanvasPoint,
+  findPencilTargetNote,
+  getGridStepTicks,
   isNoteInsideStarPower,
   mirrorSelectedNotes,
   moveSelectedNotesSafely,
   pasteNotesAtTick,
   quantizeSelectedNotes,
+  resolveTargetLane,
   shiftSelectedLanes,
 } from '../../../core/chartHelpers';
 import {
@@ -186,7 +191,7 @@ export const ChartCanvas: React.FC = () => {
     if (!snapToGrid) return Math.max(0, Math.floor(unquantizedTick));
 
     // Snap to nearest quantization interval
-    const ticksPerInterval = ticksPerBeat / (quantization / 4);
+    const ticksPerInterval = getGridStepTicks(ticksPerBeat, quantization);
     return Math.max(0, Math.round(unquantizedTick / ticksPerInterval) * ticksPerInterval);
   };
 
@@ -244,29 +249,7 @@ export const ChartCanvas: React.FC = () => {
     const vocalNotes = notes
       .filter((n) => n.instrument === 'vocals' && n.difficulty === activeDifficulty)
       .sort((a, b) => a.tick - b.tick);
-    const groups: Note[][] = [];
-    let current: Note[] = [];
-    for (let i = 0; i < vocalNotes.length; i++) {
-      const wn = vocalNotes[i];
-      const prev = i > 0 ? vocalNotes[i - 1] : null;
-      const startNew =
-        wn.phraseStart ||
-        current.length === 0 ||
-        (wn.phraseStart === undefined && ((prev && wn.tick - prev.tick > 768) || current.length >= 8));
-      if (startNew && current.length > 0) {
-        groups.push(current);
-        current = [];
-      }
-      current.push(wn);
-      if (wn.phraseEnd) {
-        groups.push(current);
-        current = [];
-      }
-    }
-    if (current.length > 0) {
-      groups.push(current);
-    }
-    return groups;
+    return buildKaraokePhrases(vocalNotes);
   }, [notes, activeDifficulty]);
 
   useEffect(() => {
@@ -1042,24 +1025,26 @@ export const ChartCanvas: React.FC = () => {
 
       // 9c. Live Karaoke Lyrics Overlay (visible in vocals track or when playing vocal phrases)
       if (vocalPhraseGroups.length > 0 && (activeInstrument === 'vocals' || isPlaying)) {
-        const activeIdx = vocalPhraseGroups.findIndex((grp) => {
-          const gStart = grp[0].tick - ticksPerBeat;
-          const lastW = grp[grp.length - 1];
-          const gEnd = lastW.tick + Math.max(96, lastW.duration) + ticksPerBeat;
-          return renderTick >= gStart && renderTick <= gEnd;
+        const activeIdx = vocalPhraseGroups.findIndex(({ syllables }, index) => {
+          const nextStart = vocalPhraseGroups[index + 1]?.syllables[0].tick ?? Infinity;
+          const end = syllables[syllables.length - 1].endTick + ticksPerBeat;
+          return renderTick >= syllables[0].tick - ticksPerBeat && renderTick <= end && renderTick < nextStart;
         });
         const displayIdx =
           activeIdx !== -1
             ? activeIdx
-            : vocalPhraseGroups.findIndex((grp) => grp[0].tick > renderTick && grp[0].tick - renderTick <= ticksPerBeat * 8);
+            : vocalPhraseGroups.findIndex(({ syllables }) => syllables[0].tick > renderTick && syllables[0].tick - renderTick <= ticksPerBeat * 8);
 
         if (displayIdx !== -1) {
           const phrase = vocalPhraseGroups[displayIdx];
           const nextPhrase = vocalPhraseGroups[displayIdx + 1];
-          const lineText = phrase.map((w) => w.lyric || 'la').join(' ');
           ctx.save();
+          ctx.font = '11px Inter';
+          const previewWidth = nextPhrase ? ctx.measureText(nextPhrase.text).width : 0;
           ctx.font = 'bold 14px Inter';
-          const textW = Math.min(totalHighwayWidth + 140, Math.max(240, ctx.measureText(lineText).width + 48));
+          const widths = phrase.syllables.map(s => ctx.measureText(s.text).width);
+          const lineWidth = widths.reduce((sum, w) => sum + w, 0);
+          const textW = Math.min(Math.max(25, width - 24), Math.max(240, lineWidth + 48, previewWidth + 48));
           const boxH = nextPhrase ? 48 : 32;
           const boxX = (width - textW) / 2;
           const boxY = Math.max(46, playheadY - 62);
@@ -1072,26 +1057,25 @@ export const ChartCanvas: React.FC = () => {
           ctx.fill();
           ctx.stroke();
 
-          // Render phrase words with word-by-word highlight synced to renderTick
-          const wordWidths = phrase.map((w) => ctx.measureText(`${w.lyric || 'la'} `).width);
-          const totalLineW = wordWidths.reduce((acc, w) => acc + w, 0);
-          let cursorX = width / 2 - totalLineW / 2;
+          ctx.save();
+          ctx.translate(width / 2, boxY + 20);
+          ctx.scale(Math.min(1, (textW - 24) / Math.max(1, lineWidth)), 1);
+          let cursorX = -lineWidth / 2;
           ctx.textAlign = 'left';
-          phrase.forEach((w, wIdx) => {
-            const wordText = `${w.lyric || 'la'} `;
-            const wordEnd = w.tick + Math.max(48, w.duration);
-            const isSung = renderTick >= w.tick && renderTick <= wordEnd;
-            const isPast = renderTick > wordEnd;
+          phrase.syllables.forEach((syllable, index) => {
+            const isSung = renderTick >= syllable.tick && renderTick < syllable.endTick;
+            const isPast = renderTick >= syllable.endTick;
             ctx.fillStyle = isSung ? '#fde047' : isPast ? '#22d3ee' : '#e4e4e7';
-            ctx.fillText(wordText, cursorX, boxY + 20);
-            cursorX += wordWidths[wIdx];
+            ctx.fillText(syllable.text, cursorX, 0);
+            cursorX += widths[index];
           });
+          ctx.restore();
 
           if (nextPhrase) {
             ctx.font = '11px Inter';
             ctx.textAlign = 'center';
             ctx.fillStyle = 'rgba(161, 161, 170, 0.72)';
-            ctx.fillText(nextPhrase.map((w) => w.lyric || 'la').join(' '), width / 2, boxY + 39);
+            ctx.fillText(nextPhrase.text, width / 2, boxY + 39, textW - 24);
           }
           ctx.restore();
         }
@@ -1256,7 +1240,7 @@ export const ChartCanvas: React.FC = () => {
 
   const handleQuantizeSelection = React.useCallback(() => {
     if (selectedNoteIds.size === 0) return;
-    const stepTicks = Math.max(12, Math.round(ticksPerBeat / (quantization / 4)));
+    const stepTicks = getGridStepTicks(ticksPerBeat, quantization);
     pushHistory();
     const quantized = quantizeSelectedNotes(useChartStore.getState().notes, selectedNoteIds, stepTicks);
     useChartStore.setState({ notes: quantized, hasUnsavedChanges: true });
@@ -1413,7 +1397,7 @@ export const ChartCanvas: React.FC = () => {
       // ArrowUp / ArrowDown: Step playhead by grid interval (or nudge selection with Shift)
       if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        const stepTicks = Math.max(12, Math.round(ticksPerBeat / (quantization / 4)));
+        const stepTicks = getGridStepTicks(ticksPerBeat, quantization);
         const delta = e.key === 'ArrowUp' ? stepTicks : -stepTicks;
         if (e.shiftKey && selectedNoteIds.size > 0) {
           const orig = new Map<string, { tick: number; lane: number }>();
@@ -1695,7 +1679,13 @@ export const ChartCanvas: React.FC = () => {
       laneWidth: LANE_WIDTH,
       tickToY,
       getCanvasX,
-      tolerancePx: 18,
+      tolerancePx: computeCanvasHitTolerancePx({
+        ticksPerBeat,
+        quantization,
+        zoomY,
+        snapToGrid,
+        maxTolerancePx: 18,
+      }),
     });
 
     setHoveredNoteId(foundHoveredNote ? foundHoveredNote.id : null);
@@ -1823,7 +1813,13 @@ export const ChartCanvas: React.FC = () => {
       laneWidth: LANE_WIDTH,
       tickToY,
       getCanvasX,
-      tolerancePx: 22,
+      tolerancePx: computeCanvasHitTolerancePx({
+        ticksPerBeat,
+        quantization,
+        zoomY,
+        snapToGrid,
+        maxTolerancePx: 22,
+      }),
     });
 
     // B. Selection Mode: Select/Move Notes or Draw Selection Box
@@ -1885,10 +1881,14 @@ export const ChartCanvas: React.FC = () => {
       }
       if (hoveredLane === null || hoveredTick === null) return;
 
+      const eraserTickTolerance = snapToGrid
+        ? Math.max(1, Math.floor(getGridStepTicks(ticksPerBeat, quantization) / 2))
+        : Math.max(2, Math.round(ticksPerBeat / 48));
+
       const noteToDelete = visibleNotes.find(
         (n) =>
           (activeInstrument === 'vocals' || n.lane === 7 || n.lane === hoveredLane) &&
-          Math.abs(n.tick - hoveredTick) < ticksPerBeat / 8
+          Math.abs(n.tick - hoveredTick) <= eraserTickTolerance
       );
       if (noteToDelete) {
         removeNote(noteToDelete.id);
@@ -1907,43 +1907,41 @@ export const ChartCanvas: React.FC = () => {
       return;
     }
 
-    // Drag-to-sustain on an existing note head or sustain tail
-    const clickedSustainNote =
-      clickedNoteJewel ||
-      visibleNotes.find(
-        (n) =>
-          (activeInstrument === 'vocals' || n.lane === 7 || n.lane === hoveredLane) &&
-          (n.lane !== 7 || activeNoteType === 'open' || Math.abs(n.tick - hoveredTick) < ticksPerBeat / 4) &&
-          (Math.abs(n.tick - hoveredTick) < ticksPerBeat / 4 ||
-            (n.duration > 0 && hoveredTick >= n.tick && hoveredTick <= n.tick + n.duration + ticksPerBeat / 4))
-      );
+    const isPhrase = activeNoteType === 'star_power' || activeNoteType === 'solo';
+    const targetLane = resolveTargetLane({
+      hoveredLane,
+      activeInstrument,
+      activeNoteType,
+    });
+
+    // Drag-to-sustain only when hitting the target lane's exact tick or an existing sustain tail
+    const clickedSustainNote = findPencilTargetNote({
+      visibleNotes,
+      hoveredTick,
+      targetLane,
+      activeInstrument,
+      ticksPerBeat,
+      quantization,
+      snapToGrid,
+    });
 
     if (clickedSustainNote) {
-      pendingHistorySnapshotRef.current = JSON.parse(JSON.stringify(notes)) as Note[];
-      setDraggedNoteId(clickedSustainNote.id);
+      if (isPhrase || activeInstrument !== 'drums') {
+        pendingHistorySnapshotRef.current = JSON.parse(JSON.stringify(notes)) as Note[];
+        setDraggedNoteId(clickedSustainNote.id);
+      }
       return;
     }
 
     // Place new note (addNote pushes history itself)
-    const isPhrase = activeNoteType === 'star_power' || activeNoteType === 'solo';
-    let targetLane = activeNoteType === 'open' ? 7 : hoveredLane;
-
-    if (activeInstrument === 'drums') {
-      if (activeNoteType === 'kick_pedal') {
-        targetLane = 0; // Strictly force Lane 0 (Bombo/Kick) regardless of click X coordinate
-      } else if (targetLane === 0) {
-        targetLane = 1; // Map leftmost lane to Red Snare if standard Pads is active
-      }
-    }
-
     const newNote = addNote({
       tick: hoveredTick,
       lane: targetLane,
       duration: isPhrase ? 192 : 0, // default 1 beat duration for newly placed phrases
     });
 
-    // Enable immediate drag-to-sustain on newly placed notes (history already pushed by addNote)
-    if (newNote && !isPhrase) {
+    // Enable immediate drag-to-sustain on newly placed melodic/phrase notes (drum hits stay 0-duration for fast rolls)
+    if (newNote && (isPhrase || activeInstrument !== 'drums')) {
       pendingHistorySnapshotRef.current = null;
       setDraggedNoteId(newNote.id);
     }

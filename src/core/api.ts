@@ -4,7 +4,7 @@ const API_ORIGIN = BASE_URL.replace(/\/api\/v1\/?$/, '');
 const REQUEST_TIMEOUT_MS = 30_000;
 const HEALTHCHECK_TIMEOUT_MS = 4_000;
 const MAX_POLL_ATTEMPTS = 480; // Up to 12 minutes at 1.5s polling for full-song CPU Demucs separation
-const AUTH_TOKEN_KEY = 'mooncharts_auth_token';
+export const SESSION_EVENT = 'mooncharts_session_change';
 
 export class AuthenticationError extends Error {
   constructor(message: string = 'Sesión expirada o no autenticada') {
@@ -27,6 +27,7 @@ export interface AuthUser {
   id: string;
   email: string;
   is_active: boolean;
+  email_verified?: boolean;
   role: string;
 }
 
@@ -50,6 +51,24 @@ export interface UploadedAudioAsset {
   status: string;
 }
 
+export interface ConImportResponse {
+  job_id: string;
+  master_asset_id: string;
+  filename: string;
+  midi_base64: string | null;
+  chart_text: string | null;
+  metadata: {
+    name?: string | null;
+    artist?: string | null;
+    album?: string | null;
+    genre?: string | null;
+    charter?: string | null;
+    year?: string | null;
+    ranks?: Record<string, number>;
+  };
+  stems: string[];
+}
+
 export interface TriggerAnalysisParams {
   instrument: string;
   bpm?: number;
@@ -63,6 +82,7 @@ export interface TriggerAnalysisParams {
   sensitivity?: number;
   isIsolatedStem?: boolean;
   useNeuralModel?: boolean;
+  guideLyrics?: string;
   masterAssetId?: string | null;
   stemAssetId?: string | null;
   projectId?: string | null;
@@ -117,33 +137,13 @@ async function extractErrorDetail(res: Response, fallback: string): Promise<stri
 }
 
 export class APIClient {
-  private static memoryToken: string | null = null;
+  static accountId: string | null = null;
   private static unauthorizedListeners = new Set<() => void>();
 
-  public static getAuthToken(): string | null {
-    if (this.memoryToken) return this.memoryToken;
-    if (typeof localStorage === 'undefined') return null;
+  private static broadcastSessionChange(action: string) {
     try {
-      const stored = localStorage.getItem(AUTH_TOKEN_KEY);
-      this.memoryToken = stored;
-      return stored;
-    } catch {
-      return null;
-    }
-  }
-
-  public static setAuthToken(token: string | null): void {
-    this.memoryToken = token;
-    if (typeof localStorage === 'undefined') return;
-    try {
-      if (token) {
-        localStorage.setItem(AUTH_TOKEN_KEY, token);
-      } else {
-        localStorage.removeItem(AUTH_TOKEN_KEY);
-      }
-    } catch {
-      // Ignore storage access errors
-    }
+      localStorage.setItem(SESSION_EVENT, action + ':' + crypto.randomUUID());
+    } catch { /* Browser storage may be disabled. */ }
   }
 
   public static onUnauthorized(listener: () => void): () => void {
@@ -154,7 +154,7 @@ export class APIClient {
   }
 
   private static notifyUnauthorized(): void {
-    this.setAuthToken(null);
+    this.accountId = null;
     this.unauthorizedListeners.forEach((cb) => cb());
   }
 
@@ -163,13 +163,12 @@ export class APIClient {
     init: RequestInit = {},
     timeoutMs = REQUEST_TIMEOUT_MS
   ): Promise<Response> {
-    const token = this.getAuthToken();
-    const headers = new Headers(init.headers || {});
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-
-    const res = await fetchWithTimeout(input, { ...init, headers }, timeoutMs);
+    const account = this.accountId;
+    const headers = new Headers(init.headers);
+    headers.set('X-Mooncharts-Client', 'editor');
+    headers.set('X-Mooncharts-Account', account ?? 'guest');
+    const res = await fetchWithTimeout(input, { ...init, credentials: 'include', headers }, timeoutMs);
+    if (account !== this.accountId) throw new Error('La cuenta activa ha cambiado.');
     if (res.status === 401) {
       this.notifyUnauthorized();
       throw new AuthenticationError(await extractErrorDetail(res, 'Debes iniciar sesión para continuar.'));
@@ -192,29 +191,37 @@ export class APIClient {
 
   public static async login(email: string, password: string): Promise<AuthUser> {
     const body = new URLSearchParams({ username: email, password });
-    const res = await fetchWithTimeout(`${BASE_URL}/users/login`, {
+    const res = await fetchWithTimeout(`${BASE_URL}/users/session`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Mooncharts-Client': 'editor' },
       body: body.toString(),
     });
     if (!res.ok) {
       throw new Error(await extractErrorDetail(res, 'Credenciales inválidas'));
     }
-    const tokenPayload = (await res.json()) as { access_token: string };
-    this.setAuthToken(tokenPayload.access_token);
-    return await this.getMe();
+    const user = await res.json() as AuthUser;
+    this.accountId = user.id;
+    this.broadcastSessionChange('login');
+    return user;
   }
 
   public static async getMe(): Promise<AuthUser> {
-    const res = await this.authorizedFetch(`${BASE_URL}/users/me`);
-    if (!res.ok) {
-      throw new Error(await extractErrorDetail(res, 'No se pudo obtener el perfil'));
-    }
-    return (await res.json()) as AuthUser;
+    const res = await fetchWithTimeout(`${BASE_URL}/users/me`, { credentials: 'include', cache: 'no-store' }, 5000);
+    if (res.status === 401) throw new AuthenticationError();
+    if (!res.ok) throw new Error('No se pudo obtener el perfil');
+    return await res.json() as AuthUser;
   }
 
-  public static logout(): void {
-    this.setAuthToken(null);
+  public static async accountAction(action: 'forgot-password' | 'reset-password' | 'verify-email' |
+    'resend-verification' | 'change-password' | 'logout' | 'logout-all', data?: Record<string, string>) {
+    const init = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
+    const url = `${BASE_URL}/users/${action}`;
+    const isPublic = ['forgot-password', 'reset-password', 'verify-email'].includes(action);
+    const response = isPublic ? await fetchWithTimeout(url, init) : await this.authorizedFetch(url, init);
+    if (!response.ok) throw new Error(await extractErrorDetail(response, 'No se pudo completar la solicitud.'));
+    if (['logout', 'logout-all', 'change-password'].includes(action)) this.accountId = null;
+    if (action !== 'forgot-password' && action !== 'resend-verification') this.broadcastSessionChange(action);
   }
 
   // --- Cloud Projects Endpoints ---
@@ -322,6 +329,7 @@ export class APIClient {
       sensitivity = 60,
       isIsolatedStem = false,
       useNeuralModel,
+      guideLyrics,
       masterAssetId = null,
       stemAssetId = null,
       projectId = null,
@@ -349,12 +357,28 @@ export class APIClient {
           sensitivity,
           is_isolated_stem: isIsolatedStem,
           use_neural_model: typeof useNeuralModel === 'boolean' ? useNeuralModel : undefined,
+          guide_lyrics: guideLyrics && guideLyrics.trim() ? guideLyrics : undefined,
         },
       }),
     });
 
     if (!res.ok) {
       throw new Error(await extractErrorDetail(res, 'Failed to trigger audio processing'));
+    }
+    return await res.json();
+  }
+
+  public static async importConPackage(file: File, projectId?: string | null): Promise<ConImportResponse> {
+    const formData = new FormData();
+    formData.append('file', file);
+
+    const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const res = await this.authorizedFetch(`${BASE_URL}/audio/import-con${query}`, {
+      method: 'POST',
+      body: formData,
+    });
+    if (!res.ok) {
+      throw new Error(await extractErrorDetail(res, 'No se pudo importar el paquete Xbox 360 CON'));
     }
     return await res.json();
   }

@@ -23,7 +23,7 @@ vi.mock('../audio/audioEngine', () => ({
 
 describe('End-to-End Frontend Charting & Cloud Persistence Workflow', () => {
   beforeEach(() => {
-    APIClient.logout();
+    APIClient.accountId = null;
     useChartStore.setState({
       notes: [],
       bpm: 120,
@@ -63,13 +63,7 @@ describe('End-to-End Frontend Charting & Cloud Persistence Workflow', () => {
   it('completes auth -> AI generation -> edit/quantize -> QA autofix -> cloud save -> export/reimport round-trip', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
-      // 1. Login + getMe
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ access_token: 'e2e-jwt-token', token_type: 'bearer' }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        })
-      )
+      // 1. Browser session
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ id: 'u-e2e', email: 'e2e@charts.dev', is_active: true, role: 'user' }), {
           status: 200,
@@ -199,7 +193,7 @@ describe('End-to-End Frontend Charting & Cloud Persistence Workflow', () => {
       },
     });
     expect(saved.id).toBe('proj-e2e-1');
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
 
     // Step F: Export `.chart` and re-import round-trip fidelity check
     const exportedText = exportToChartFile(

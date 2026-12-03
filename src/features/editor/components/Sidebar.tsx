@@ -1,6 +1,6 @@
 import React from 'react';
-import { useChartStore, Note } from '../../../store/useChartStore';
-import { computeTapTempoBpm, secondsToTick, tickToSeconds } from '../../../core/utils/timeUtils';
+import { useChartStore } from '../../../store/useChartStore';
+import { computeTapTempoBpm, tickToSeconds } from '../../../core/utils/timeUtils';
 import {
   Sliders, Cpu, Sparkles, AlertTriangle, Waves,
   Volume2, Activity, Trash2, Check, RefreshCw, Upload, Clock, X, Plus, Edit2, Layers, Flag
@@ -9,7 +9,8 @@ import Swal from 'sweetalert2';
 import { APIClient, AuthenticationError } from '../../../core/api';
 import { audioEngine } from '../../../core/audio/audioEngine';
 import { autoFixChartIssues, validateChartPlayability } from '../../../core/chartValidator';
-import { parseTimestampedLyrics } from '../../../core/lyricsParser';
+import { buildVocalNotesFromStanzas, parseTimestampedLyrics, TimestampedLyricLine } from '../../../core/lyricsParser';
+import { AI_GENRE_OPTIONS } from '../constants/genres';
 
 export const Sidebar: React.FC = () => {
   const {
@@ -21,6 +22,7 @@ export const Sidebar: React.FC = () => {
     backingVolume,
     notes,
     audioFile,
+    sessionEpoch,
     processingStatus,
     aiSuggestions,
     validationWarnings,
@@ -58,7 +60,6 @@ export const Sidebar: React.FC = () => {
     updateMetadata,
     generateDifficultiesFromExpert,
     pushHistory,
-    setAuthUser,
     setAuthModalOpen
   } = useChartStore();
 
@@ -139,10 +140,9 @@ export const Sidebar: React.FC = () => {
   );
   const activeTicksPerBeat = useChartStore((s) => s.ticksPerBeat);
 
-  // Clear the stem file if the active instrument changes
   React.useEffect(() => {
     setStemFile(null);
-  }, [activeInstrument]);
+  }, [activeInstrument, sessionEpoch]);
 
   const handleStemUpload = (stemId: string, e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -151,23 +151,84 @@ export const Sidebar: React.FC = () => {
     }
   };
 
+  const parsedTimestampedStanzas = React.useMemo(
+    () => (lyricsMode === 'timestamped' ? parseTimestampedLyrics(lyricsText) : []),
+    [lyricsMode, lyricsText]
+  );
+
+  const applySyncedStanzas = (parsed: TimestampedLyricLine[], fileLabel?: string) => {
+    const { bpms, ticksPerBeat, activeDifficulty, notes, pushHistory } = useChartStore.getState();
+    pushHistory();
+
+    const { nextNotes, newVocalNotes } = buildVocalNotesFromStanzas({
+      stanzas: parsed,
+      bpms,
+      ticksPerBeat,
+      activeDifficulty,
+      existingNotes: notes,
+    });
+
+    useChartStore.setState({ notes: nextNotes, hasUnsavedChanges: true });
+    Swal.fire({
+      title: fileLabel ? '¡Letra Importada y Sincronizada!' : '¡Sincronización Exitosa!',
+      html: `Se sincronizaron <strong>${parsed.length}</strong> estrofas (<strong>${newVocalNotes.length}</strong> palabras) en la pista de voz correctamente.`,
+      icon: 'success',
+      background: '#09090b',
+      color: '#f4f4f5',
+      confirmButtonColor: '#06b6d4',
+    });
+  };
+
   const handleLyricsFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const text = event.target?.result as string;
-        setLyricsText(text);
-      };
-      reader.readAsText(file);
-    }
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const rawText = typeof event.target?.result === 'string' ? event.target.result : '';
+      const cleanedText = rawText.replace(/^\uFEFF/, '');
+      setLyricsText(cleanedText);
+
+      const parsed = parseTimestampedLyrics(cleanedText);
+      if (parsed.length > 0) {
+        setLyricsMode('timestamped');
+        const { notes, activeDifficulty } = useChartStore.getState();
+        const hasExistingVocals = notes.some(
+          (n) => n.instrument === 'vocals' && n.difficulty === activeDifficulty
+        );
+        if (!hasExistingVocals) {
+          applySyncedStanzas(parsed, file.name);
+        } else {
+          Swal.fire({
+            title: 'Archivo de letra cargado',
+            text: `Se detectaron ${parsed.length} estrofas con tiempo en ${file.name}. ¿Deseas reemplazar las notas de voz actuales ahora?`,
+            icon: 'question',
+            showCancelButton: true,
+            confirmButtonText: 'Sincronizar ahora',
+            cancelButtonText: 'Solo cargar texto',
+            background: '#09090b',
+            color: '#f4f4f5',
+            confirmButtonColor: '#06b6d4',
+          }).then((res) => {
+            if (res.isConfirmed) {
+              applySyncedStanzas(parsed, file.name);
+            }
+          });
+        }
+      } else {
+        setLyricsMode('simple');
+      }
+      input.value = '';
+    };
+    reader.readAsText(file, 'utf-8');
   };
 
   const handleSyncTimestampedLyrics = () => {
     if (!lyricsText.trim()) {
       Swal.fire({
         title: 'Líricas Vacías',
-        text: 'Por favor, ingresa o carga líricas con marcas de tiempo primero.',
+        text: 'Por favor, ingresa o carga un archivo .lrc, .srt, .vtt o texto con marcas de tiempo primero.',
         icon: 'warning',
         background: '#09090b',
         color: '#f4f4f5',
@@ -180,7 +241,7 @@ export const Sidebar: React.FC = () => {
     if (parsed.length === 0) {
       Swal.fire({
         title: 'Formato Incorrecto',
-        text: 'No se detectaron marcas de tiempo válidas. Usa el formato [00:12] o [12] al inicio de cada línea de estrofa.',
+        text: 'No se detectaron marcas de tiempo válidas (.lrc, .srt, .vtt, [00:12] o [12]).',
         icon: 'warning',
         background: '#09090b',
         color: '#f4f4f5',
@@ -189,44 +250,7 @@ export const Sidebar: React.FC = () => {
       return;
     }
 
-    const { bpms, ticksPerBeat, activeDifficulty, notes, pushHistory } = useChartStore.getState();
-
-    pushHistory();
-
-    // Clear existing vocal notes for the active difficulty
-    const nonVocalNotes = notes.filter(n => !(n.instrument === 'vocals' && n.difficulty === activeDifficulty));
-
-    const newVocalNotes: Note[] = [];
-    parsed.forEach((stanza) => {
-      const startTick = Math.floor(secondsToTick(stanza.seconds, bpms, ticksPerBeat));
-      const words = stanza.text.split(/\s+/).filter(Boolean);
-      
-      words.forEach((word, idx) => {
-        // Space each word by 1 beat (192 ticks)
-        const tick = startTick + idx * 192;
-        newVocalNotes.push({
-          id: `note-vocal-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 5)}`,
-          tick,
-          lane: 0,
-          duration: 96, // default 0.5 beat duration to look visual immediately
-          difficulty: activeDifficulty,
-          instrument: 'vocals',
-          lyric: word,
-          phraseStart: idx === 0,
-          phraseEnd: idx === words.length - 1
-        });
-      });
-    });
-
-    useChartStore.setState({ notes: [...nonVocalNotes, ...newVocalNotes] });
-    Swal.fire({
-      title: '¡Sincronización Exitosa!',
-      html: `Se sincronizaron <strong>${parsed.length}</strong> estrofas (<strong>${newVocalNotes.length}</strong> palabras) en la pista de voz correctamente.`,
-      icon: 'success',
-      background: '#09090b',
-      color: '#f4f4f5',
-      confirmButtonColor: '#8b5cf6',
-    });
+    applySyncedStanzas(parsed);
   };
 
   const handleLocalDSPAnalysis = async () => {
@@ -243,10 +267,12 @@ export const Sidebar: React.FC = () => {
       return;
     }
 
+    const runEpoch = useChartStore.getState().sessionEpoch;
     setProcessingJob('local-dsp', 'processing');
     try {
       const { bpms: activeBpms, ticksPerBeat } = useChartStore.getState();
       const peaks = await audioEngine.analyzeFilePeaks(targetFile, activeBpms, ticksPerBeat, activeInstrument);
+      if (useChartStore.getState().sessionEpoch !== runEpoch) return;
       setSuggestions(peaks);
       setWarnings([]);
       setProcessingJob('local-dsp', 'completed');
@@ -262,6 +288,7 @@ export const Sidebar: React.FC = () => {
         });
       }
     } catch (err) {
+      if (useChartStore.getState().sessionEpoch !== runEpoch) return;
       console.warn('Local DSP peak analysis failed:', err);
       setProcessingJob(null, 'failed');
       Swal.fire({
@@ -290,7 +317,7 @@ export const Sidebar: React.FC = () => {
       return;
     }
 
-    if (!APIClient.getAuthToken()) {
+    if (!useChartStore.getState().authUser) {
       setAuthModalOpen(true);
       Swal.fire({
         title: 'Inicia Sesión Requerida',
@@ -303,6 +330,10 @@ export const Sidebar: React.FC = () => {
       return;
     }
 
+    if (!useChartStore.getState().authUser?.email_verified) {
+      setAuthModalOpen(true);
+      return;
+    }
     const {
       audioFile: currentAudioFile,
       masterAssetId,
@@ -335,6 +366,7 @@ export const Sidebar: React.FC = () => {
       return;
     }
 
+    const runEpoch = useChartStore.getState().sessionEpoch;
     setProcessingJob('api-job', 'processing');
     setDetectedBpm(null);
 
@@ -345,6 +377,7 @@ export const Sidebar: React.FC = () => {
       let resolvedMasterId = masterAssetFile === currentAudioFile ? masterAssetId : null;
       if (!resolvedMasterId) {
         const masterAsset = await APIClient.uploadAudio(currentAudioFile, cloudProjectId);
+        if (useChartStore.getState().sessionEpoch !== runEpoch) return;
         resolvedMasterId = masterAsset.id;
         setMasterAsset(currentAudioFile, resolvedMasterId);
       }
@@ -353,6 +386,7 @@ export const Sidebar: React.FC = () => {
       let resolvedStemId: string | null = null;
       if (useIsolatedStem && stemFile) {
         const stemAsset = await APIClient.uploadStem(stemFile, cloudProjectId);
+        if (useChartStore.getState().sessionEpoch !== runEpoch) return;
         resolvedStemId = stemAsset.id;
       }
 
@@ -363,6 +397,7 @@ export const Sidebar: React.FC = () => {
         ticksPerBeat,
         quantization: activeQuant,
         metadata: activeMetadata,
+        lyricsText: activeLyricsText,
       } = useChartStore.getState();
       const initialBpm = activeBpms[0]?.bpm ?? 120;
       const jobResponse = await APIClient.triggerAnalysis({
@@ -378,17 +413,21 @@ export const Sidebar: React.FC = () => {
         sensitivity: aiSensitivity,
         isIsolatedStem: useIsolatedStem,
         useNeuralModel: true,
+        guideLyrics: activeInstrument === 'vocals' ? activeLyricsText : undefined,
         masterAssetId: resolvedMasterId,
         stemAssetId: resolvedStemId,
         projectId: cloudProjectId,
       });
+      if (useChartStore.getState().sessionEpoch !== runEpoch) return;
       const jobId = jobResponse.id;
 
       // 3. Poll Job status
       const job = await APIClient.pollJob(jobId);
+      if (useChartStore.getState().sessionEpoch !== runEpoch) return;
 
       // Load separated audio stems from backend dynamically!
       await audioEngine.loadStemsFromBackend(jobId);
+      if (useChartStore.getState().sessionEpoch !== runEpoch) return;
 
       // 4. Complete and update state store
       setProcessingJob(jobId, 'completed');
@@ -400,10 +439,10 @@ export const Sidebar: React.FC = () => {
         setDetectedBpm(job.result_data.detected_bpm);
       }
     } catch (err) {
+      if (useChartStore.getState().sessionEpoch !== runEpoch) return;
       console.warn("Connection to FastAPI failed.", err);
       setProcessingJob('api-job', 'failed');
       if (err instanceof AuthenticationError) {
-        setAuthUser(null);
         setAuthModalOpen(true);
         Swal.fire({
           title: 'Sesión Expirada',
@@ -851,20 +890,21 @@ export const Sidebar: React.FC = () => {
               </div>
             </div>
 
+            <label className="shrink-0 block w-full py-1.5 px-3 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-bold text-zinc-200 border border-dark-border text-center cursor-pointer transition-all">
+              📁 Subir archivo (.lrc, .srt, .vtt, .txt)
+              <input
+                type="file"
+                accept=".lrc,.srt,.vtt,.txt,text/plain"
+                onChange={handleLyricsFileUpload}
+                className="hidden"
+              />
+            </label>
+
             {lyricsMode === 'simple' ? (
               <div className="flex flex-col flex-grow gap-2">
                 <p className="text-[10px] text-dark-muted shrink-0">
-                  Carga un archivo .txt con la letra. Cada palabra se sincronizará secuencialmente a medida que aceptes las sugerencias de voz.
+                  Carga un .txt plano o pega la letra. Cada palabra se sincronizará secuencialmente a medida que aceptes las sugerencias de voz.
                 </p>
-                <label className="shrink-0 block w-full py-1.5 px-3 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-bold text-zinc-200 border border-dark-border text-center cursor-pointer transition-all">
-                  📁 Seleccionar archivo .txt
-                  <input
-                    type="file"
-                    accept=".txt"
-                    onChange={handleLyricsFileUpload}
-                    className="hidden"
-                  />
-                </label>
                 <textarea
                   value={lyricsText}
                   onChange={(e) => setLyricsText(e.target.value)}
@@ -883,24 +923,11 @@ export const Sidebar: React.FC = () => {
                   <Waves size={12} />
                   {processingStatus === 'processing' ? 'Analizando audio...' : 'Detectar Picos Vocales (DSP Offline)'}
                 </button>
-                <button
-                  type="button"
-                  onClick={handleTriggerAI}
-                  disabled={processingStatus === 'processing' || !audioFile}
-                  className={`w-full shrink-0 py-1.5 px-2 font-bold text-[10px] rounded border transition-all flex items-center justify-center gap-1.5 ${
-                    processingStatus === 'processing' || !audioFile
-                      ? 'bg-zinc-800 text-zinc-500 border-zinc-700/50 cursor-not-allowed'
-                      : 'bg-purple-600 hover:bg-purple-500 text-white border-purple-400/30 active:scale-[0.98] cursor-pointer'
-                  }`}
-                >
-                  <Sparkles size={12} />
-                  {processingStatus === 'processing' ? 'Transcribiendo con IA...' : 'Transcribir Voces con IA (Demucs + Whisper)'}
-                </button>
               </div>
             ) : (
               <div className="flex flex-col flex-grow gap-2">
                 <p className="text-[10px] text-dark-muted shrink-0">
-                  Escribe estrofas con su segundo de inicio como <code className="text-cyan-400 bg-zinc-950 px-1 py-0.2 rounded font-mono">[00:12] hola mundo</code> para colocarlas automáticamente.
+                  Sube un <code className="text-cyan-400 bg-zinc-950 px-1 py-0.2 rounded font-mono">.lrc</code>, <code className="text-cyan-400 bg-zinc-950 px-1 py-0.2 rounded font-mono">.srt</code> o <code className="text-cyan-400 bg-zinc-950 px-1 py-0.2 rounded font-mono">.vtt</code>, o pega líneas como <code className="text-cyan-400 bg-zinc-950 px-1 py-0.2 rounded font-mono">[00:12.50] hola mundo</code>.
                 </p>
                 <textarea
                   value={lyricsText}
@@ -912,10 +939,29 @@ export const Sidebar: React.FC = () => {
                   onClick={handleSyncTimestampedLyrics}
                   className="w-full shrink-0 py-1.5 px-2 bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white font-bold text-[10px] rounded border border-cyan-400/20 active:scale-[0.98] transition-all flex items-center justify-center gap-1"
                 >
-                  ⚡ Sincronizar Estrofas en el Editor
+                  ⚡ Sincronizar Estrofas en el Editor{parsedTimestampedStanzas.length > 0 ? ` (${parsedTimestampedStanzas.length})` : ''}
                 </button>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={handleTriggerAI}
+              disabled={processingStatus === 'processing' || !audioFile}
+              title="Aísla la voz con Demucs, alinea cada palabra con Faster-Whisper y mide la duración real de las sílabas/palabras sostenidas."
+              className={`w-full shrink-0 py-1.5 px-2 font-bold text-[10px] rounded border transition-all flex items-center justify-center gap-1.5 ${
+                processingStatus === 'processing' || !audioFile
+                  ? 'bg-zinc-800 text-zinc-500 border-zinc-700/50 cursor-not-allowed'
+                  : 'bg-purple-600 hover:bg-purple-500 text-white border-purple-400/30 active:scale-[0.98] cursor-pointer'
+              }`}
+            >
+              <Sparkles size={12} />
+              {processingStatus === 'processing'
+                ? 'Alineando voces con IA...'
+                : lyricsText.trim()
+                  ? 'Alinear Karaoke con IA (Letra Guía + Voz)'
+                  : 'Transcribir Voces con IA (Demucs + Whisper)'}
+            </button>
 
             {/* Synchronized Vocal Words & Phrase Editor */}
             {vocalTimelineNotes.length > 0 && (
@@ -1045,6 +1091,7 @@ export const Sidebar: React.FC = () => {
                     <input
                       type="file"
                       accept=".mp3,.wav,.ogg"
+                      key={`${sessionEpoch}-${activeInstrument}`}
                       onChange={(e) => setStemFile(e.target.files?.[0] || null)}
                       className="hidden"
                     />
@@ -1066,12 +1113,11 @@ export const Sidebar: React.FC = () => {
                     title="Calibra densidad rítmica, filtro de ruido y acordes según el estilo de la canción"
                     className="bg-zinc-900 border border-zinc-700/80 rounded px-1.5 py-0.5 text-[10px] text-zinc-200 focus:outline-none focus:border-purple-500 max-w-[155px]"
                   >
-                    <option value="auto">Auto (Inteligente)</option>
-                    <option value="pop">Pop / Electrónica / Synth</option>
-                    <option value="ballad">Balada / Acústica / R&amp;B</option>
-                    <option value="rock">Rock / Indie / Punk</option>
-                    <option value="metal">Metal / Shred / Prog</option>
-                    <option value="funk">Funk / Hip-Hop / Urbano</option>
+                    {AI_GENRE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
 

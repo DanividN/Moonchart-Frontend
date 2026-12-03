@@ -7,17 +7,19 @@ import { KeyboardLegend } from './features/editor/components/KeyboardLegend';
 import { useChartStore } from './store/useChartStore';
 import {
   Disc, Music4, Cpu, Cloud, CloudOff, RefreshCw, Upload, Download,
-  FileCode2, Save, FolderOpen, Menu, X, User
+  FileCode2, FilePlus2, Save, FolderOpen, Menu, X, User
 } from 'lucide-react';
 import { MetadataModal } from './features/editor/components/MetadataModal';
 import { CloudProjectsModal } from './features/editor/components/CloudProjectsModal';
 import { HoverTip } from './features/editor/components/HoverTip';
-import { APIClient } from './core/api';
+import { APIClient, AuthenticationError, SESSION_EVENT } from './core/api';
+import { audioEngine } from './core/audio/audioEngine';
 import { exportToChartFile, generateSongIniContent } from './core/chartExporter';
 import { parseChartFile } from './core/chartImporter';
 import { exportToMidiFile } from './core/midi/midiExporter';
+import { parseMidiFile } from './core/midi/midiImporter';
 import { getBPMAtTick, getTimeSignatureAtTick } from './core/utils/timeUtils';
-import { loadDraftFromStorage, saveDraftToStorage } from './core/autosave';
+import { AccountLinkDialog, readAccountLink } from './features/editor/components/AccountControls';
 import Swal from 'sweetalert2';
 
 const HEALTHCHECK_INTERVAL_MS = 15_000;
@@ -31,15 +33,19 @@ const App: React.FC = () => {
     bpms,
     timeSignatures,
     sections,
+    quantization,
     ticksPerBeat,
     currentTick,
     songName, 
     audioFile, 
     metadata,
     lyricsText,
+    aiSuggestions,
     hasUnsavedChanges,
     processingJobId,
     authUser,
+    draftStorageFailed,
+    draftOwner,
     isAuthModalOpen,
     setAudioFile,
     setBpm,
@@ -52,6 +58,9 @@ const App: React.FC = () => {
   } = useChartStore();
   
   const [isMetadataOpen, setIsMetadataOpen] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [accountLink, setAccountLink] = useState(readAccountLink);
+  const [editorKey, setEditorKey] = useState(0);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [bpmDraft, setBpmDraft] = useState(String(bpm));
   const [apiHealth, setApiHealth] = useState<{
@@ -70,42 +79,22 @@ const App: React.FC = () => {
 
   useEffect(() => {
     setBpmDraft(String(bpm));
-  }, [bpm]);
-
-  // Restore local autosave draft on initial mount if workspace is untouched
-  useEffect(() => {
-    const draft = loadDraftFromStorage();
-    if (!draft) return;
-    try {
-      const parsed = JSON.parse(draft.projectJson) as { notes?: unknown[]; metadata?: Record<string, unknown> };
-      const currentState = useChartStore.getState();
-      if (
-        Array.isArray(parsed.notes) &&
-        parsed.metadata &&
-        typeof parsed.metadata === 'object' &&
-        !currentState.hasUnsavedChanges &&
-        currentState.notes.length === 0
-      ) {
-        currentState.loadProject(draft.projectJson);
-      }
-    } catch {
-      // Ignore malformed autosave draft
-    }
-  }, []);
+  }, [bpm, draftOwner]);
 
   // Debounced autosave to localStorage for all exported project fields (even before the first note)
   useEffect(() => {
-    if (!hasUnsavedChanges) return;
+    if (!ready || !hasUnsavedChanges) return;
     const timer = setTimeout(() => {
-      saveDraftToStorage(useChartStore.getState().exportProject());
+      useChartStore.getState().persistDraft();
     }, 1000);
     return () => clearTimeout(timer);
-  }, [notes, bpms, timeSignatures, sections, metadata, lyricsText, hasUnsavedChanges]);
+  }, [ready, authUser, notes, bpms, timeSignatures, sections, metadata, quantization, lyricsText, aiSuggestions, hasUnsavedChanges]);
 
   // Warn before closing tab if there are unsaved changes
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       if (!hasUnsavedChanges) return;
+      useChartStore.getState().persistDraft();
       e.preventDefault();
       e.returnValue = '';
     };
@@ -145,15 +134,70 @@ const App: React.FC = () => {
     };
   }, [runHealthCheck]);
 
-  // Restore authenticated user session if JWT exists
   useEffect(() => {
-    if (APIClient.getAuthToken()) {
-      APIClient.getMe()
-        .then((user) => setAuthUser(user))
-        .catch(() => setAuthUser(null));
-    }
-    return APIClient.onUnauthorized(() => setAuthUser(null));
+    let active = true;
+    let version = 0;
+    let initial = true;
+    try { localStorage.removeItem('mooncharts_auth_token'); } catch { /* Private browsing */ }
+    const expire = () => {
+      setAuthUser(null);
+      useChartStore.setState({ isAuthModalOpen: true, authNotice: 'La sesión caducó. Vuelve a entrar para continuar con tu proyecto.' });
+    };
+    const sync = async (signedOut = false) => {
+      const request = ++version;
+      const previous = APIClient.accountId;
+      try {
+        const user = await APIClient.getMe();
+        if (!active || request !== version || previous !== APIClient.accountId) return;
+        APIClient.accountId = user.id;
+        useChartStore.getState().restoreWorkspace(user, initial);
+      } catch (err) {
+        if (!active || request !== version || previous !== APIClient.accountId) return;
+        if (initial || err instanceof AuthenticationError) {
+          APIClient.accountId = null;
+          const current = useChartStore.getState();
+          if (initial || signedOut || !current.draftOwner) current.restoreWorkspace(null, initial);
+          else if (current.authUser) expire();
+        }
+      } finally {
+        if (active && request === version) { initial = false; setReady(true); }
+      }
+    };
+    void sync();
+    const refresh = () => { void sync(); };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== SESSION_EVENT) return;
+      const action = event.newValue?.split(':')[0] ?? '';
+      void sync(['logout', 'logout-all', 'change-password'].includes(action));
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('online', refresh);
+    window.addEventListener('focus', refresh);
+    const unsubscribe = APIClient.onUnauthorized(() => {
+      version++;
+      expire();
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('focus', refresh);
+    };
   }, [setAuthUser]);
+
+  useEffect(() => {
+    const capture = () => {
+      const link = readAccountLink();
+      if (link) {
+        setAccountLink(link);
+        history.replaceState(history.state, '', location.pathname + location.search);
+      }
+    };
+    capture();
+    window.addEventListener('hashchange', capture);
+    return () => window.removeEventListener('hashchange', capture);
+  }, []);
 
   const commitBpmDraft = () => {
     const parsed = parseFloat(bpmDraft);
@@ -166,17 +210,20 @@ const App: React.FC = () => {
 
   const handleAudioUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (file) {
       setAudioFile(file);
     }
   };
 
   const handleProjectLoad = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const epoch = useChartStore.getState().sessionEpoch;
     const file = e.target.files?.[0];
     e.target.value = '';
     if (file) {
       const reader = new FileReader();
       reader.onload = (event) => {
+        if (useChartStore.getState().sessionEpoch !== epoch) return;
         const jsonStr = event.target?.result as string;
         if (jsonStr) {
           const success = useChartStore.getState().loadProject(jsonStr);
@@ -209,7 +256,7 @@ const App: React.FC = () => {
 
   const handleSaveProject = () => {
     const jsonStr = useChartStore.getState().exportProject();
-    saveDraftToStorage(jsonStr);
+    useChartStore.getState().persistDraft();
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -222,7 +269,32 @@ const App: React.FC = () => {
     markSaved();
   };
 
+  const handleNewProject = async () => {
+    const current = useChartStore.getState();
+    if (current.hasUnsavedChanges) {
+      const choice = await Swal.fire({
+        title: '¿Crear un proyecto nuevo?',
+        text: 'Hay cambios sin guardar. Puedes descargar el proyecto actual como archivo .moonproject antes de continuar.',
+        icon: 'warning',
+        showDenyButton: true,
+        showCancelButton: true,
+        confirmButtonText: 'Guardar y crear',
+        denyButtonText: 'Descartar y crear',
+        cancelButtonText: 'Cancelar',
+        background: '#09090b',
+        color: '#f4f4f5',
+        confirmButtonColor: '#8b5cf6',
+      });
+      if (choice.isDismissed || useChartStore.getState().sessionEpoch !== current.sessionEpoch) return;
+      if (choice.isConfirmed) handleSaveProject();
+    }
+    current.newProject();
+    setEditorKey(key => key + 1);
+    setIsMobileSidebarOpen(false);
+  };
+
   const handleChartImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const epoch = useChartStore.getState().sessionEpoch;
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
@@ -244,12 +316,139 @@ const App: React.FC = () => {
     }
 
     try {
+      const headerBuf = await file.slice(0, 4).arrayBuffer();
+      if (useChartStore.getState().sessionEpoch !== epoch) return;
+      const headerMagic = new TextDecoder('latin1').decode(headerBuf);
+      const lowerName = file.name.toLowerCase();
+
+      if (headerMagic === 'CON ' || headerMagic === 'LIVE' || headerMagic === 'PIRS') {
+        if (!useChartStore.getState().authUser) {
+          Swal.fire({
+            title: 'Inicia sesión para importar CON',
+            text: 'Desempaquetar un archivo Xbox 360 CON (.mogg multipista) requiere estar autenticado en la API.',
+            icon: 'info',
+            background: '#09090b',
+            color: '#f4f4f5',
+            confirmButtonColor: '#8b5cf6',
+          });
+          setAuthModalOpen(true);
+          return;
+        }
+
+        if (!useChartStore.getState().authUser?.email_verified) {
+          setAuthModalOpen(true);
+          return;
+        }
+        Swal.fire({
+          title: 'Importando paquete CON...',
+          text: 'Extrayendo metadatos, MIDI y pistas de audio (.mogg)...',
+          allowOutsideClick: false,
+          background: '#09090b',
+          color: '#f4f4f5',
+          didOpen: () => {
+            Swal.showLoading();
+          },
+        });
+
+        const conResult = await APIClient.importConPackage(file);
+        if (useChartStore.getState().sessionEpoch !== epoch) return;
+
+        const dtaMeta = conResult.metadata || {};
+        const fallbackMeta = {
+          name: dtaMeta.name || file.name,
+          artist: dtaMeta.artist || 'Artista Desconocido',
+          album: dtaMeta.album || '',
+          charter: dtaMeta.charter || '',
+          year: dtaMeta.year || '',
+          genre: dtaMeta.genre || 'Rock',
+          diff_guitar: dtaMeta.ranks?.guitar,
+          diff_bass: dtaMeta.ranks?.bass,
+          diff_drums: dtaMeta.ranks?.drum,
+          diff_vocals: dtaMeta.ranks?.vocals,
+          diff_band: dtaMeta.ranks?.band,
+        };
+
+        let parsed;
+        if (conResult.midi_base64) {
+          const bin = atob(conResult.midi_base64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) {
+            bytes[i] = bin.charCodeAt(i);
+          }
+          parsed = parseMidiFile(bytes, fallbackMeta);
+        } else if (conResult.chart_text) {
+          parsed = parseChartFile(conResult.chart_text);
+        } else {
+          throw new Error('El paquete CON no contiene archivo .mid ni .chart.');
+        }
+
+        importChartData(parsed);
+        const postImportEpoch = useChartStore.getState().sessionEpoch;
+        const songArrayBuf = await audioEngine.loadStemsFromBackend(conResult.job_id);
+        if (useChartStore.getState().sessionEpoch !== postImportEpoch) return;
+
+        const cleanSlug = (parsed.metadata.name || 'song').replace(/[^\w.-]+/g, '_');
+        const masterAudioFile = songArrayBuf
+          ? new File([songArrayBuf], `${cleanSlug}.ogg`, { type: 'audio/ogg' })
+          : null;
+
+        useChartStore.setState({
+          audioFile: masterAudioFile,
+          songName: parsed.metadata.name || cleanSlug,
+          masterAssetId: conResult.master_asset_id,
+          masterAssetFile: masterAudioFile,
+          processingJobId: conResult.job_id,
+          processingStatus: 'completed',
+        });
+
+        Swal.fire({
+          title: 'Paquete CON Importado',
+          text: `Se cargó ${parsed.metadata.name || file.name} (${parsed.notes.length} notas a ${parsed.bpm} BPM) con pistas: ${conResult.stems.join(', ')}.`,
+          icon: 'success',
+          background: '#09090b',
+          color: '#f4f4f5',
+          confirmButtonColor: '#8b5cf6',
+        });
+        return;
+      }
+
+      if (headerMagic === 'MThd' || lowerName.endsWith('.mid') || lowerName.endsWith('.midi')) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (useChartStore.getState().sessionEpoch !== epoch) return;
+        const parsed = parseMidiFile(bytes, {
+          name: file.name.replace(/\.(mid|midi)$/i, ''),
+        });
+        if (parsed.notes.length === 0) {
+          Swal.fire({
+            title: 'MIDI Vacío',
+            text: 'No se encontraron notas o pistas estándar (PART GUITAR, BASS, DRUMS, VOCALS) en el archivo .mid.',
+            icon: 'warning',
+            background: '#09090b',
+            color: '#f4f4f5',
+            confirmButtonColor: '#8b5cf6',
+          });
+          return;
+        }
+
+        importChartData(parsed);
+        Swal.fire({
+          title: 'MIDI Importado',
+          text: `Se cargaron ${parsed.notes.length} notas/eventos a ${parsed.bpm} BPM (Resolución ${parsed.ticksPerBeat}).`,
+          icon: 'success',
+          background: '#09090b',
+          color: '#f4f4f5',
+          confirmButtonColor: '#8b5cf6',
+        });
+        return;
+      }
+
       const text = await file.text();
+      if (useChartStore.getState().sessionEpoch !== epoch) return;
       const parsed = parseChartFile(text);
       if (parsed.notes.length === 0) {
         Swal.fire({
           title: 'Chart Vacío',
-          text: 'No se encontraron notas o letras válidas en el archivo .chart seleccionado.',
+          text: 'No se encontraron notas o letras válidas en el archivo seleccionado.',
           icon: 'warning',
           background: '#09090b',
           color: '#f4f4f5',
@@ -268,10 +467,10 @@ const App: React.FC = () => {
         confirmButtonColor: '#8b5cf6',
       });
     } catch (err) {
-      console.error('Failed to import .chart file:', err);
+      console.error('Failed to import chart/MIDI/CON file:', err);
       Swal.fire({
         title: 'Error al Importar',
-        text: 'No se pudo leer el archivo .chart.',
+        text: err instanceof Error ? err.message : 'No se pudo leer el archivo seleccionado.',
         icon: 'error',
         background: '#09090b',
         color: '#f4f4f5',
@@ -281,12 +480,13 @@ const App: React.FC = () => {
   };
 
   const handleExportChart = async (customMeta?: typeof metadata, exportFormat: 'chart' | 'mid' = 'chart') => {
+    const exportingProject = useChartStore.getState();
     try {
       const activeMeta = customMeta || metadata;
       const JSZip = (await import('jszip')).default;
       const zip = new JSZip();
 
-      const { bpms: activeBpms, timeSignatures: activeTS, sections: activeSections } = useChartStore.getState();
+      const { bpms: activeBpms, timeSignatures: activeTS, sections: activeSections } = exportingProject;
 
       // 1. Generate notes file (chart or mid)
       if (exportFormat === 'chart') {
@@ -398,7 +598,7 @@ const App: React.FC = () => {
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-      markSaved();
+      if (useChartStore.getState().sessionEpoch === exportingProject.sessionEpoch) markSaved();
     } catch (err) {
       console.error("Failed to generate Clone Hero song folder zip", err);
       Swal.fire({
@@ -412,6 +612,7 @@ const App: React.FC = () => {
     }
   };
 
+  if (!ready) return <main className="p-6 text-zinc-200">Abriendo el editor…</main>;
   return (
     <div className="flex flex-col h-screen w-screen bg-dark-bg font-sans overflow-hidden select-none">
       
@@ -488,6 +689,17 @@ const App: React.FC = () => {
             accept=".moonproject,.json" 
             className="hidden" 
           />
+          <HoverTip label="Nuevo proyecto">
+            <button
+              type="button"
+              onClick={handleNewProject}
+              aria-label="Nuevo proyecto"
+              className="flex items-center gap-1.5 p-1.5 2xl:px-2.5 2xl:py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
+            >
+              <FilePlus2 size={14} className="text-sky-400" />
+              <span className="hidden 2xl:inline">Nuevo</span>
+            </button>
+          </HoverTip>
           <HoverTip label="Cargar Proyecto (.moonproject)">
             <button
               onClick={() => projectInputRef.current?.click()}
@@ -516,17 +728,16 @@ const App: React.FC = () => {
             type="file" 
             ref={chartInputRef} 
             onChange={handleChartImport} 
-            accept=".chart" 
             className="hidden" 
           />
-          <HoverTip label="Importar notes.chart">
+          <HoverTip label="Importar .chart, .mid o paquete Xbox 360 CON">
             <button
               onClick={() => chartInputRef.current?.click()}
-              aria-label="Importar .chart"
+              aria-label="Importar chart, MIDI o paquete CON"
               className="flex items-center gap-1.5 p-1.5 2xl:px-2.5 2xl:py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-dark-border text-[11px] font-bold text-zinc-300 hover:text-white transition-all active:scale-95 cursor-pointer"
             >
               <FileCode2 size={14} className="text-purple-400" />
-              <span className="hidden 2xl:inline">Importar .chart</span>
+              <span className="hidden 2xl:inline">Importar</span>
             </button>
           </HoverTip>
 
@@ -634,7 +845,7 @@ const App: React.FC = () => {
       </header>
 
       {/* Editor Main Area */}
-      <div className="flex flex-row flex-grow w-full h-0 relative">
+      <div key={editorKey + ':' + (draftOwner ?? 'guest')} className="flex flex-row flex-grow w-full h-0 relative">
         <div className="flex flex-col flex-grow h-full overflow-hidden relative">
           {/* Main Controls Panel (Vite + Toolbar) */}
           <Toolbar />
@@ -670,14 +881,17 @@ const App: React.FC = () => {
       </div>
 
       {/* Modal interactivo de personalización de metadatos */}
-      <MetadataModal 
+      <MetadataModal key={draftOwner ?? 'guest'}
         isOpen={isMetadataOpen} 
         onClose={() => setIsMetadataOpen(false)} 
         onConfirmExport={handleExportChart} 
       />
 
-      {/* Modal de autenticación JWT y proyectos en PostgreSQL */}
-      <CloudProjectsModal
+      {draftStorageFailed && <p role="alert" className="fixed bottom-4 left-4 z-50 rounded bg-amber-950 p-3 text-xs text-amber-100">
+        El navegador no pudo guardar el borrador. Usa Guardar para descargar tu proyecto antes de cerrar esta pestaña.
+      </p>}
+      {accountLink && <AccountLinkDialog key={accountLink.token} link={accountLink} onClose={() => setAccountLink(null)} />}
+      <CloudProjectsModal key={authUser?.id ?? 'guest'}
         isOpen={isAuthModalOpen}
         onClose={() => setAuthModalOpen(false)}
       />

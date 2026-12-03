@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useChartStore } from '../../../store/useChartStore';
 import { X, Music, User, Disc, Calendar, Layers, Shield, Award, Image as ImageIcon, Video, Film } from 'lucide-react';
+import { METADATA_GENRE_SUGGESTIONS } from '../constants/genres';
 
 interface MetadataModalProps {
   isOpen: boolean;
@@ -215,11 +216,17 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({ isOpen, onClose, o
                   <Music size={13} className="absolute left-3 top-2.5 text-dark-muted" />
                   <input 
                     type="text" 
+                    list="metadata-genre-suggestions"
                     value={genre} 
                     onChange={(e) => setGenre(e.target.value)}
                     className="w-full bg-zinc-900 border border-dark-border hover:border-zinc-700 focus:border-purple-600 rounded-lg py-2 pl-9 pr-3 text-xs text-zinc-200 focus:outline-none transition-colors"
                     placeholder="Rock"
                   />
+                  <datalist id="metadata-genre-suggestions">
+                    {METADATA_GENRE_SUGGESTIONS.map((g) => (
+                      <option key={g} value={g} />
+                    ))}
+                  </datalist>
                 </div>
               </div>
 

@@ -102,48 +102,23 @@ describe('APIClient', () => {
     await expect(APIClient.pollJob('job-2')).rejects.toThrow('Demucs crashed');
   });
 
-  it('stores JWT on login, attaches Bearer header, and clears session on logout', async () => {
-    APIClient.logout();
-
-    const fetchMock = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ access_token: 'jwt-abc-123', token_type: 'bearer' }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        })
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({ id: 'u-1', email: 'user@example.com', is_active: true, role: 'user' }),
-          {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          }
-        )
-      )
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify([]), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        })
-      );
-
-    const user = await APIClient.login('user@example.com', 'password123');
-    expect(user.email).toBe('user@example.com');
-    expect(APIClient.getAuthToken()).toBe('jwt-abc-123');
-
+  it('uses a cookie session bound to the expected account and revokes it on logout', async () => {
+    const mock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ id: 'u1', email: 'user@example.com' }))
+      .mockResolvedValueOnce(Response.json([]))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await APIClient.login('user@example.com', 'password123');
     await APIClient.listProjects();
-    const [, init] = fetchMock.mock.calls[2];
-    const headers = new Headers(init?.headers);
-    expect(headers.get('Authorization')).toBe('Bearer jwt-abc-123');
-
-    APIClient.logout();
-    expect(APIClient.getAuthToken()).toBeNull();
+    expect(mock.mock.calls[0][0]).toContain('/users/session');
+    expect(mock.mock.calls[1][1]?.credentials).toBe('include');
+    expect(new Headers(mock.mock.calls[1][1]?.headers).get('X-Mooncharts-Account')).toBe('u1');
+    await APIClient.accountAction('logout');
+    expect(mock.mock.calls[2][0]).toContain('/users/logout');
+    expect(APIClient.accountId).toBeNull();
   });
 
-  it('throws AuthenticationError, clears token, and notifies listeners on 401', async () => {
-    APIClient.setAuthToken('expired-jwt');
+  it('notifies listeners when the session has expired', async () => {
+    APIClient.accountId = 'expired-account';
     const unauthorizedListener = vi.fn();
     const unsubscribe = APIClient.onUnauthorized(unauthorizedListener);
 
@@ -155,7 +130,7 @@ describe('APIClient', () => {
     );
 
     await expect(APIClient.listProjects()).rejects.toBeInstanceOf(AuthenticationError);
-    expect(APIClient.getAuthToken()).toBeNull();
+    expect(APIClient.accountId).toBeNull();
     expect(unauthorizedListener).toHaveBeenCalledTimes(1);
 
     unsubscribe();
@@ -200,5 +175,26 @@ describe('APIClient', () => {
       is_isolated_stem: false,
       use_neural_model: true,
     });
+  });
+
+  it('triggerAnalysis forwards guide_lyrics for karaoke vocal alignment when provided', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 'job-vocals-1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+
+    await APIClient.triggerAnalysis({
+      instrument: 'vocals',
+      bpm: 156.6,
+      guideLyrics: '[00:14.19] Por tu amor he sufrido tanto',
+      masterAssetId: 'm-voc',
+    });
+
+    const [, init] = fetchMock.mock.calls[0];
+    const body = JSON.parse(String(init?.body));
+    expect(body.job_type).toBe('midi_generation:vocals');
+    expect(body.options.guide_lyrics).toBe('[00:14.19] Por tu amor he sufrido tanto');
   });
 });

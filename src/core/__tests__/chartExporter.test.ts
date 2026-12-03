@@ -105,4 +105,21 @@ describe('chartExporter', () => {
     expect(chart).not.toContain('  576 = N 67 0');
     expect(chart).toContain('  768 = N 4 0\n  768 = N 68 0');
   });
+
+  it('serializes custom section events into [Events]', () => {
+    const chart = exportToChartFile(
+      [],
+      120,
+      baseMeta,
+      'expert',
+      192,
+      undefined,
+      [
+        { tick: 0, name: 'Intro' },
+        { tick: 1536, name: 'Solo Principal' },
+      ]
+    );
+    expect(chart).toContain('  0 = E "section Intro"');
+    expect(chart).toContain('  1536 = E "section Solo Principal"');
+  });
 });

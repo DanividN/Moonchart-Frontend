@@ -1,9 +1,9 @@
 import React from 'react';
 import { useChartStore, Note } from '../../../store/useChartStore';
-import { secondsToTick, tickToSeconds } from '../../../core/utils/timeUtils';
+import { computeTapTempoBpm, secondsToTick, tickToSeconds } from '../../../core/utils/timeUtils';
 import {
   Sliders, Cpu, Sparkles, AlertTriangle, Waves,
-  Volume2, Activity, Trash2, Check, RefreshCw, Upload, Clock, X, Plus, Edit2
+  Volume2, Activity, Trash2, Check, RefreshCw, Upload, Clock, X, Plus, Edit2, Layers, Flag
 } from 'lucide-react';
 import Swal from 'sweetalert2';
 import { APIClient, AuthenticationError } from '../../../core/api';
@@ -46,11 +46,17 @@ export const Sidebar: React.FC = () => {
     setCurrentTick,
     bpms,
     timeSignatures,
+    sections,
+    metadata,
     currentTick,
     addBPMChange,
     removeBPMChange,
     addTimeSignatureChange,
     removeTimeSignatureChange,
+    addSection,
+    removeSection,
+    updateMetadata,
+    generateDifficultiesFromExpert,
     pushHistory,
     setAuthUser,
     setAuthModalOpen
@@ -88,6 +94,26 @@ export const Sidebar: React.FC = () => {
   const [newBpmInput, setNewBpmInput] = React.useState('120');
   const [newTsNum, setNewTsNum] = React.useState('4');
   const [newTsDenom, setNewTsDenom] = React.useState('4');
+  const [newSectionInput, setNewSectionInput] = React.useState('Intro');
+  const tapTimestampsRef = React.useRef<number[]>([]);
+  const [tapBpmReadout, setTapBpmReadout] = React.useState<number | null>(null);
+
+  const handleTapTempo = () => {
+    const now = performance.now();
+    const recent = [...tapTimestampsRef.current.filter((t) => now - t <= 2500), now].slice(-10);
+    tapTimestampsRef.current = recent;
+    const computed = computeTapTempoBpm(recent);
+    if (computed !== null) {
+      setTapBpmReadout(computed);
+      setNewBpmInput(String(computed));
+    }
+  };
+
+  const nudgeAudioOffset = (deltaSec: number) => {
+    const currentOffset = Number(metadata.offset || 0);
+    const next = Math.max(0, Math.round((currentOffset + deltaSec) * 1000) / 1000);
+    updateMetadata({ offset: next });
+  };
 
   const [lyricsMode, setLyricsMode] = React.useState<'simple' | 'timestamped'>('simple');
   const [stemFile, setStemFile] = React.useState<File | null>(null);
@@ -465,14 +491,22 @@ export const Sidebar: React.FC = () => {
         </div>
 
         <div className="space-y-2 mb-3">
-          <div className="flex gap-2 items-center">
+          <div className="flex gap-1.5 items-center">
             <input 
               type="number" 
               value={newBpmInput}
               onChange={(e) => setNewBpmInput(e.target.value)}
-              className="w-full bg-zinc-950 border border-dark-border text-xs rounded px-2 py-1.5 focus:border-emerald-500 outline-none"
+              className="w-full min-w-0 bg-zinc-950 border border-dark-border text-xs rounded px-2 py-1.5 focus:border-emerald-500 outline-none"
               placeholder="Ej: 125.5"
             />
+            <button
+              type="button"
+              onClick={handleTapTempo}
+              title="Haz clic rítmicamente al compás de la canción para medir el BPM"
+              className="shrink-0 px-2 py-1.5 rounded bg-zinc-900 hover:bg-emerald-950/60 border border-dark-border hover:border-emerald-500/60 text-[10px] font-bold text-emerald-300 transition-colors cursor-pointer active:scale-95"
+            >
+              Tap{tapBpmReadout ? ` ${tapBpmReadout}` : ''}
+            </button>
             <button 
               onClick={() => {
                 const val = parseFloat(newBpmInput);
@@ -480,11 +514,27 @@ export const Sidebar: React.FC = () => {
                   addBPMChange(currentTick, val);
                 }
               }}
-              className="bg-emerald-600 hover:bg-emerald-500 text-white p-1.5 rounded transition-colors cursor-pointer"
+              className="bg-emerald-600 hover:bg-emerald-500 text-white p-1.5 rounded transition-colors cursor-pointer shrink-0"
               title="Añadir BPM en el Tick actual"
             >
               <Plus size={14} />
             </button>
+          </div>
+          <div className="flex items-center justify-between gap-1 text-[9px] text-dark-muted">
+            <span>Offset: <strong className="font-mono text-zinc-300">{(metadata.offset || 0).toFixed(2)}s</strong></span>
+            <div className="flex items-center gap-1">
+              {[-0.05, -0.01, 0.01, 0.05].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => nudgeAudioOffset(d)}
+                  className="px-1 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-dark-border font-mono text-[9px] text-zinc-300 cursor-pointer"
+                  title={`Ajustar inicio de audio ${d > 0 ? '+' : ''}${Math.round(d * 1000)} ms`}
+                >
+                  {d > 0 ? '+' : ''}{Math.round(d * 1000)}ms
+                </button>
+              ))}
+            </div>
           </div>
           <p className="text-[9px] text-dark-muted">El marcador se añadirá en el tick actual ({currentTick}).</p>
         </div>
@@ -688,6 +738,73 @@ export const Sidebar: React.FC = () => {
               });
             })()}
           </div>
+        </div>
+
+        {/* Secciones ([Events] Clone Hero Practice Markers) */}
+        <div className="mt-3 pt-3 border-t border-dark-border/60 space-y-2">
+          <div className="flex items-center justify-between text-[10px]">
+            <span className="font-bold text-amber-400 uppercase tracking-wider flex items-center gap-1">
+              <Flag size={11} />
+              Secciones ([Events])
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {['Intro', 'Verse', 'Chorus', 'Solo', 'Bridge', 'Outro'].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => addSection(currentTick, preset)}
+                title={`Añadir sección "${preset}" en Tick ${currentTick}`}
+                className="px-1.5 py-0.5 rounded bg-zinc-900 hover:bg-amber-950/60 border border-dark-border hover:border-amber-500/50 text-[9px] font-semibold text-zinc-300 hover:text-amber-300 transition-colors cursor-pointer"
+              >
+                +{preset}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={newSectionInput}
+              onChange={(e) => setNewSectionInput(e.target.value)}
+              placeholder="Ej: Guitar Solo 1"
+              className="min-w-0 flex-1 bg-zinc-950 border border-dark-border text-xs rounded px-2 py-1 focus:border-amber-500 outline-none text-zinc-200"
+            />
+            <button
+              type="button"
+              onClick={() => addSection(currentTick, newSectionInput)}
+              title={`Añadir sección en Tick ${currentTick}`}
+              className="bg-amber-600 hover:bg-amber-500 text-black p-1.5 rounded transition-colors cursor-pointer shrink-0"
+            >
+              <Plus size={14} />
+            </button>
+          </div>
+          {sections.length > 0 && (
+            <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
+              {sections.map((sec) => (
+                <div
+                  key={`${sec.tick}-${sec.name}`}
+                  onClick={() => setCurrentTick(sec.tick)}
+                  className="flex items-center justify-between bg-zinc-900 border border-dark-border hover:bg-zinc-800 rounded px-2 py-1 text-[10px] cursor-pointer"
+                >
+                  <span className="font-mono text-zinc-400">Tick {sec.tick}</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-amber-300">{sec.name}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeSection(sec.tick);
+                      }}
+                      className="text-red-400 hover:text-red-300 p-0.5 cursor-pointer"
+                      title="Eliminar sección"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1011,6 +1128,45 @@ export const Sidebar: React.FC = () => {
               >
                 <Waves size={13} />
                 Analizar localmente (DSP Offline)
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = generateDifficultiesFromExpert();
+                  if (!ok) {
+                    Swal.fire({
+                      title: 'Faltan notas en Expert',
+                      text: 'Primero genera o dibuja notas en la dificultad EXPERT de este instrumento para poder derivar Hard, Medium y Easy.',
+                      icon: 'info',
+                      background: '#09090b',
+                      color: '#f4f4f5',
+                      confirmButtonColor: '#8b5cf6',
+                    });
+                    return;
+                  }
+                  const updated = useChartStore.getState().notes.filter((n) => n.instrument === activeInstrument);
+                  const countByDiff = (d: string) => updated.filter((n) => n.difficulty === d).length;
+                  Swal.fire({
+                    title: 'Dificultades Generadas',
+                    text: `Expert: ${countByDiff('expert')} · Hard: ${countByDiff('hard')} · Medium: ${countByDiff('medium')} · Easy: ${countByDiff('easy')}`,
+                    icon: 'success',
+                    timer: 2600,
+                    showConfirmButton: false,
+                    background: '#09090b',
+                    color: '#f4f4f5',
+                  });
+                }}
+                disabled={!notes.some((n) => n.instrument === activeInstrument && n.difficulty === 'expert')}
+                title="Reduce automáticamente la pista Expert en Hard (5c), Medium (4c) y Easy (3c) con un clic"
+                className={`w-full py-1.5 px-3 rounded-lg flex items-center justify-center gap-2 text-[11px] font-bold border transition-all ${
+                  !notes.some((n) => n.instrument === activeInstrument && n.difficulty === 'expert')
+                    ? 'bg-zinc-900 text-zinc-500 border-zinc-800 cursor-not-allowed'
+                    : 'bg-zinc-900 hover:bg-zinc-800 text-emerald-400 hover:text-emerald-300 border-emerald-900/50 active:scale-[0.98] cursor-pointer'
+                }`}
+              >
+                <Layers size={13} />
+                Generar H / M / E desde Expert
               </button>
             </div>
           </>

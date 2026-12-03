@@ -3,6 +3,7 @@ import {
   calculateTrackStats,
   copyNotesSelection,
   findNoteAtCanvasPoint,
+  generateLowerDifficulties,
   isNoteInsideStarPower,
   mirrorSelectedNotes,
   moveSelectedNotesSafely,
@@ -184,6 +185,35 @@ describe('chartHelpers', () => {
       expect(stats.totalNotes).toBe(4);
       expect(stats.peakNps).toBe(3);
       expect(stats.avgNps).toBeGreaterThan(2);
+    });
+
+    it('generates progressive Hard, Medium, and Easy reductions from Expert track', () => {
+      const expertTrack: Note[] = [
+        makeNote({ id: 'e1', tick: 0, lane: 0, type: 'strum' }),
+        makeNote({ id: 'e2', tick: 0, lane: 2, type: 'strum' }),
+        makeNote({ id: 'e3', tick: 0, lane: 4, type: 'strum' }),
+        makeNote({ id: 'e4', tick: 48, lane: 1, type: 'tap' }),
+        makeNote({ id: 'e5', tick: 96, lane: 4, type: 'hopo' }),
+        makeNote({ id: 'e6', tick: 192, lane: 3, type: 'strum' }),
+        makeNote({ id: 'e7', tick: 384, lane: 4, type: 'tap' }),
+      ];
+
+      const reduced = generateLowerDifficulties(expertTrack, 'guitar', 192);
+      const hard = reduced.filter((n) => n.difficulty === 'hard');
+      const medium = reduced.filter((n) => n.difficulty === 'medium');
+      const easy = reduced.filter((n) => n.difficulty === 'easy');
+
+      expect(reduced.filter((n) => n.difficulty === 'expert')).toHaveLength(7);
+      // Hard caps 3-note chord at tick 0 to 2 notes, skips 1/16 tap at 48, converts tap at 384 -> hopo
+      expect(hard.filter((n) => n.tick === 0)).toHaveLength(2);
+      expect(hard.some((n) => n.tick === 48)).toBe(false);
+      expect(hard.find((n) => n.tick === 384)?.type).toBe('hopo');
+      // Medium folds lane 4 -> 3, max 4 lanes, all strum
+      expect(Math.max(...medium.map((n) => n.lane))).toBeLessThanOrEqual(3);
+      expect(medium.every((n) => n.type === 'strum')).toBe(true);
+      // Easy folds to lanes <= 2, single notes only (no chords at tick 0)
+      expect(easy.filter((n) => n.tick === 0)).toHaveLength(1);
+      expect(Math.max(...easy.map((n) => n.lane))).toBeLessThanOrEqual(2);
     });
   });
 });

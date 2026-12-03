@@ -46,7 +46,9 @@ export const ChartCanvas: React.FC = () => {
     notes,
     bpms,
     timeSignatures,
+    sections,
     isPlaying,
+    isPlaytestMode,
     currentTick,
     ticksPerBeat,
     zoomX,
@@ -64,6 +66,7 @@ export const ChartCanvas: React.FC = () => {
     setZoomY,
     setSelectedTool,
     togglePlay,
+    togglePlaytestMode,
     undo,
     redo,
     updateNoteDuration,
@@ -102,6 +105,58 @@ export const ChartCanvas: React.FC = () => {
   const [dragOffsetStartY, setDragOffsetStartY] = useState<number | null>(null);
   const [dragOffsetStartValue, setDragOffsetStartValue] = useState<number>(0);
   const [isHoveringOffsetHandle, setIsHoveringOffsetHandle] = useState(false);
+
+  const playtestRef = useRef<{
+    hitIds: Set<string>;
+    missedIds: Set<string>;
+    flashByLane: Map<number, { color: string; untilMs: number }>;
+    score: number;
+    combo: number;
+    maxCombo: number;
+    hits: number;
+    misses: number;
+    judgment: string;
+  }>({
+    hitIds: new Set(),
+    missedIds: new Set(),
+    flashByLane: new Map(),
+    score: 0,
+    combo: 0,
+    maxCombo: 0,
+    hits: 0,
+    misses: 0,
+    judgment: 'LISTO (A S J K L)',
+  });
+  const [playtestHud, setPlaytestHud] = useState({
+    score: 0,
+    combo: 0,
+    maxCombo: 0,
+    hits: 0,
+    misses: 0,
+    judgment: 'LISTO (A S J K L)',
+  });
+
+  useEffect(() => {
+    playtestRef.current = {
+      hitIds: new Set(),
+      missedIds: new Set(),
+      flashByLane: new Map(),
+      score: 0,
+      combo: 0,
+      maxCombo: 0,
+      hits: 0,
+      misses: 0,
+      judgment: 'LISTO (A S J K L)',
+    };
+    setPlaytestHud({
+      score: 0,
+      combo: 0,
+      maxCombo: 0,
+      hits: 0,
+      misses: 0,
+      judgment: 'LISTO (A S J K L)',
+    });
+  }, [isPlaytestMode, activeInstrument, activeDifficulty]);
 
   // Configuration Constants
   const LANE_COUNT = activeInstrument === 'drums' ? 5 : 5; // standard 5-fret/lane layout
@@ -455,6 +510,33 @@ export const ChartCanvas: React.FC = () => {
         ctx.lineTo(startX + totalHighwayWidth + 8, y);
         ctx.stroke();
         ctx.setLineDash([]);
+      });
+
+      // 4c. Draw Song Section Markers ([Events] section)
+      sections.forEach((sec) => {
+        const y = renderTickToY(sec.tick);
+        if (y < -20 || y > height + 20) return;
+
+        ctx.save();
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(startX, y);
+        ctx.lineTo(startX + totalHighwayWidth, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.font = 'bold 10px Inter';
+        const tagW = Math.min(totalHighwayWidth - 12, ctx.measureText(sec.name).width + 14);
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.92)';
+        ctx.beginPath();
+        ctx.roundRect(startX + 4, y - 16, tagW, 14, 4);
+        ctx.fill();
+        ctx.fillStyle = '#09090b';
+        ctx.textAlign = 'left';
+        ctx.fillText(sec.name, startX + 10, y - 6);
+        ctx.restore();
       });
 
       // 5. Render real audio waveform envelope (or subtle center reference line when idle)
@@ -871,6 +953,61 @@ export const ChartCanvas: React.FC = () => {
         }
       }
 
+      // 9b2. Playtest Mode Receptors & Missed Note Tracking
+      if (isPlaytestMode) {
+        const nowMs = performance.now();
+        const pt = playtestRef.current;
+        const missThresholdTicks = Math.max(48, Math.round(ticksPerBeat * 0.35));
+
+        if (isPlaying) {
+          let missAdded = false;
+          for (const note of visibleNotes) {
+            if (note.type === 'star_power' || note.type === 'solo') continue;
+            if (note.tick < renderTick - missThresholdTicks && !pt.hitIds.has(note.id) && !pt.missedIds.has(note.id)) {
+              pt.missedIds.add(note.id);
+              pt.misses += 1;
+              pt.combo = 0;
+              pt.judgment = 'MISS';
+              missAdded = true;
+            }
+          }
+          if (missAdded) {
+            setPlaytestHud({
+              score: pt.score,
+              combo: pt.combo,
+              maxCombo: pt.maxCombo,
+              hits: pt.hits,
+              misses: pt.misses,
+              judgment: pt.judgment,
+            });
+          }
+        }
+
+        const keyLabels = ['A', 'S', 'J', 'K', 'L'];
+        for (let laneIdx = 0; laneIdx < LANE_COUNT; laneIdx++) {
+          const rx = getCanvasX(laneIdx, width) + LANE_WIDTH / 2;
+          const flash = pt.flashByLane.get(laneIdx);
+          const isFlashing = flash && flash.untilMs > nowMs;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(rx, playheadY, isFlashing ? 18 : 14, 0, Math.PI * 2);
+          ctx.fillStyle = isFlashing ? flash.color : 'rgba(24, 24, 27, 0.85)';
+          ctx.globalAlpha = isFlashing ? 0.6 : 0.9;
+          ctx.fill();
+          ctx.globalAlpha = 1.0;
+          ctx.strokeStyle = LANE_COLORS[laneIdx] || '#ffffff';
+          ctx.lineWidth = isFlashing ? 3 : 2;
+          ctx.stroke();
+
+          ctx.fillStyle = '#f4f4f5';
+          ctx.font = 'bold 10px JetBrains Mono';
+          ctx.textAlign = 'center';
+          ctx.fillText(keyLabels[laneIdx] || String(laneIdx + 1), rx, playheadY + 3.5);
+          ctx.restore();
+        }
+      }
+
       // Playhead handle arrows
       ctx.fillStyle = '#f43f5e';
       ctx.beginPath();
@@ -1090,7 +1227,7 @@ export const ChartCanvas: React.FC = () => {
     return () => {
       cancelAnimationFrame(animationId);
     };
-  }, [visibleNotes, starPowerNoteIds, vocalPhraseGroups, bpms, timeSignatures, ticksPerBeat, waveformEnvelope, isPlaying, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isHoveringOffsetHandle, isDraggingOffset]);
+  }, [visibleNotes, starPowerNoteIds, vocalPhraseGroups, bpms, timeSignatures, sections, ticksPerBeat, waveformEnvelope, isPlaying, isPlaytestMode, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isHoveringOffsetHandle, isDraggingOffset]);
 
   const handleCopySelection = React.useCallback(() => {
     const copied = copyNotesSelection(notes, selectedNoteIds);
@@ -1151,6 +1288,70 @@ export const ChartCanvas: React.FC = () => {
       }
 
       const keyLower = e.key.toLowerCase();
+
+      // Playtest mode fret & open/kick input handling while playing
+      if (isPlaytestMode && isPlaying && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const keyLaneMap: Record<string, number> = {
+          a: 0,
+          '1': 0,
+          s: 1,
+          '2': 1,
+          j: 2,
+          '3': 2,
+          k: 3,
+          '4': 3,
+          l: 4,
+          '5': 4,
+          f: activeInstrument === 'drums' ? 0 : 7,
+          enter: activeInstrument === 'drums' ? 0 : 7,
+        };
+        if (keyLower in keyLaneMap && !e.repeat) {
+          e.preventDefault();
+          const targetLane = keyLaneMap[keyLower];
+          const pt = playtestRef.current;
+          const nowTick = liveTickRef.current;
+          const hitWindowTicks = Math.max(48, Math.round(ticksPerBeat * 0.35));
+
+          const candidates = visibleNotes
+            .filter(
+              (n) =>
+                n.type !== 'star_power' &&
+                n.type !== 'solo' &&
+                n.lane === targetLane &&
+                !pt.hitIds.has(n.id) &&
+                !pt.missedIds.has(n.id) &&
+                Math.abs(n.tick - nowTick) <= hitWindowTicks
+            )
+            .sort((a, b) => Math.abs(a.tick - nowTick) - Math.abs(b.tick - nowTick));
+
+          const displayLane = targetLane === 7 ? 2 : targetLane;
+          if (candidates.length > 0) {
+            const matched = candidates[0];
+            pt.hitIds.add(matched.id);
+            pt.hits += 1;
+            pt.combo += 1;
+            pt.maxCombo = Math.max(pt.maxCombo, pt.combo);
+            const mult = Math.min(4, 1 + Math.floor(pt.combo / 10));
+            pt.score += 50 * mult;
+            pt.judgment = Math.abs(matched.tick - nowTick) <= hitWindowTicks * 0.45 ? '¡PERFECTO!' : '¡BIEN!';
+            pt.flashByLane.set(displayLane, { color: '#10b981', untilMs: performance.now() + 180 });
+          } else {
+            pt.combo = 0;
+            pt.misses += 1;
+            pt.judgment = 'MISS';
+            pt.flashByLane.set(displayLane, { color: '#f43f5e', untilMs: performance.now() + 180 });
+          }
+          setPlaytestHud({
+            score: pt.score,
+            combo: pt.combo,
+            maxCombo: pt.maxCombo,
+            hits: pt.hits,
+            misses: pt.misses,
+            judgment: pt.judgment,
+          });
+          return;
+        }
+      }
 
       // Ctrl + Z / Ctrl + Y / Ctrl + Shift + Z: Undo / Redo
       if ((e.ctrlKey || e.metaKey) && keyLower === 'z') {
@@ -1303,7 +1504,7 @@ export const ChartCanvas: React.FC = () => {
     
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [notes, activeDifficulty, activeInstrument, selectedNoteIds, clipboardNotes, hoveredTick, currentTick, ticksPerBeat, quantization, addNote, pushHistory, undo, redo, togglePlay, setSelectedTool, setCurrentTick, handleCopySelection, handlePasteAt, handleQuantizeSelection]);
+  }, [notes, visibleNotes, activeDifficulty, activeInstrument, isPlaytestMode, isPlaying, selectedNoteIds, clipboardNotes, hoveredTick, currentTick, ticksPerBeat, quantization, addNote, pushHistory, undo, redo, togglePlay, setSelectedTool, setCurrentTick, handleCopySelection, handlePasteAt, handleQuantizeSelection]);
 
   // Commit exact paused playhead tick cleanly when playback stops
   const wasPlayingRef = useRef(isPlaying);
@@ -1900,6 +2101,39 @@ export const ChartCanvas: React.FC = () => {
           <span className="text-zinc-400">NPS: <strong className="text-emerald-400">{trackStats.avgNps}</strong></span>
           <span className="text-zinc-600">·</span>
           <span className="text-zinc-400">Pico: <strong className="text-amber-400">{trackStats.peakNps}/s</strong></span>
+        </div>
+      )}
+
+      {isPlaytestMode && (
+        <div className="absolute top-12 left-3 z-20 flex flex-col gap-1 bg-zinc-950/90 border border-emerald-700/60 rounded-xl px-3 py-2 text-[10px] font-mono text-zinc-200 shadow-lg backdrop-blur-sm">
+          <div className="flex items-center justify-between gap-3">
+            <span className="font-bold text-emerald-400 uppercase tracking-wider">🎮 Playtest</span>
+            <button
+              type="button"
+              onClick={togglePlaytestMode}
+              className="text-zinc-400 hover:text-white text-[10px] font-bold px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 cursor-pointer"
+            >
+              Salir
+            </button>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <span>Pts: <strong className="text-white">{playtestHud.score}</strong></span>
+            <span>Combo: <strong className="text-amber-400">{playtestHud.combo}x</strong></span>
+            <span>
+              Precisión:{' '}
+              <strong className="text-cyan-400">
+                {playtestHud.hits + playtestHud.misses > 0
+                  ? Math.round((playtestHud.hits / (playtestHud.hits + playtestHud.misses)) * 100)
+                  : 100}%
+              </strong>
+            </span>
+          </div>
+          <div className="text-[9px] text-zinc-400 flex items-center justify-between gap-2">
+            <span className={playtestHud.judgment === 'MISS' ? 'text-rose-400 font-bold' : 'text-emerald-300 font-bold'}>
+              {playtestHud.judgment}
+            </span>
+            <span>Teclas: A S J K L · F/Enter</span>
+          </div>
         </div>
       )}
 

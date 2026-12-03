@@ -317,3 +317,39 @@ export const getCrossedBeatsInInterval = (
 
   return events;
 };
+
+/**
+ * Computes BPM from recent tap timestamps (ms), ignoring pauses > 2.5s.
+ */
+export const computeTapTempoBpm = (timestampsMs: number[]): number | null => {
+  if (timestampsMs.length < 2) return null;
+
+  // Keep only the contiguous recent tap burst (reset on >2.5s pause)
+  const burst: number[] = [timestampsMs[timestampsMs.length - 1]];
+  for (let i = timestampsMs.length - 2; i >= 0 && burst.length < 10; i--) {
+    if (burst[0] - timestampsMs[i] > 2500) break;
+    burst.unshift(timestampsMs[i]);
+  }
+  if (burst.length < 2) return null;
+
+  const intervals: number[] = [];
+  for (let i = 1; i < burst.length; i++) {
+    const dt = burst[i] - burst[i - 1];
+    if (dt >= 150 && dt <= 2500) {
+      intervals.push(dt);
+    }
+  }
+  if (intervals.length === 0) return null;
+
+  intervals.sort((a, b) => a - b);
+  const mid = Math.floor(intervals.length / 2);
+  const medianMs =
+    intervals.length % 2 === 0
+      ? (intervals[mid - 1] + intervals[mid]) / 2
+      : intervals[mid];
+  if (medianMs <= 0) return null;
+
+  const rawBpm = 60000 / medianMs;
+  const clamped = Math.max(20, Math.min(400, Math.round(rawBpm * 10) / 10));
+  return clamped;
+};

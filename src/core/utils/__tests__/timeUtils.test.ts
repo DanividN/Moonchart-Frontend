@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeTapTempoBpm,
   getCrossedBeatsInInterval,
   getGridLinesInRange,
   getMeasureMarkersUpTo,
@@ -73,5 +74,13 @@ describe('timeUtils Time Signature support', () => {
       { tick: 0, measureNumber: 1 },
       { tick: 5760, measureNumber: 11 },
     ]);
+  });
+
+  it('computes BPM cleanly from tap timestamps and resets across pauses', () => {
+    expect(computeTapTempoBpm([1000])).toBeNull();
+    // 500ms apart = 120 BPM (ignoring stale tap 6s earlier)
+    expect(computeTapTempoBpm([100, 6100, 6600, 7100, 7600])).toBe(120);
+    // 400ms apart = 150 BPM
+    expect(computeTapTempoBpm([1000, 1400, 1800, 2200])).toBe(150);
   });
 });

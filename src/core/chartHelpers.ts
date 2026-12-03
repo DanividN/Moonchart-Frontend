@@ -378,3 +378,172 @@ export function calculateTrackStats(
 
   return { totalNotes, peakNps, avgNps };
 }
+
+interface ReductionSpec {
+  difficulty: 'hard' | 'medium' | 'easy';
+  maxLane: number;
+  minGapTicks: number;
+  maxChordSize: number;
+  downbeatChordsOnly: boolean;
+  stripTap: boolean;
+  stripHopo: boolean;
+  stripOpen: boolean;
+  keepSolo: boolean;
+}
+
+function reduceDifficultyTrack(
+  expertNotes: Note[],
+  instrument: Note['instrument'],
+  spec: ReductionSpec,
+  ticksPerBeat: number
+): Note[] {
+  const phrases = expertNotes.filter(
+    (n) => n.type === 'star_power' || (spec.keepSolo && n.type === 'solo')
+  );
+  const playable = expertNotes
+    .filter((n) => n.type !== 'star_power' && n.type !== 'solo')
+    .sort((a, b) => a.tick - b.tick || a.lane - b.lane);
+
+  // Group simultaneous notes by tick so chords are reduced consistently as a unit
+  const byTick = new Map<number, Note[]>();
+  for (const n of playable) {
+    const list = byTick.get(n.tick) || [];
+    list.push(n);
+    byTick.set(n.tick, list);
+  }
+
+  const reduced: Note[] = [];
+  let lastKeptTick = -99999;
+
+  for (const phrase of phrases) {
+    reduced.push({
+      ...phrase,
+      id: `red-${spec.difficulty}-ph-${phrase.tick}-${phrase.type}`,
+      difficulty: spec.difficulty,
+    });
+  }
+
+  const sortedTicks = Array.from(byTick.keys()).sort((a, b) => a - b);
+  for (const tick of sortedTicks) {
+    if (tick - lastKeptTick < spec.minGapTicks) continue;
+
+    const group = byTick.get(tick) || [];
+    const isDownbeat = tick % Math.max(1, ticksPerBeat * 4) === 0;
+    const allowChordHere =
+      spec.maxChordSize > 1 && (!spec.downbeatChordsOnly || isDownbeat || group.length >= 2 && spec.difficulty === 'hard');
+
+    const picked = group.slice(0, allowChordHere ? spec.maxChordSize : 1);
+    const usedLanes = new Set<number>();
+
+    for (const orig of picked) {
+      let lane = orig.lane;
+      let type = orig.type;
+
+      if (lane === 7) {
+        if (spec.stripOpen) {
+          lane = 0;
+          type = 'strum';
+        }
+      } else if (instrument === 'drums') {
+        if (lane > spec.maxLane) {
+          lane = spec.maxLane;
+        }
+        if (lane === 0) {
+          type = 'kick_pedal';
+        } else if (lane === 1 && type === 'cymbal') {
+          type = 'strum';
+        }
+      } else {
+        if (lane > spec.maxLane) {
+          lane = spec.maxLane;
+        }
+        if (spec.stripHopo && (type === 'hopo' || type === 'tap')) {
+          type = 'strum';
+        } else if (spec.stripTap && type === 'tap') {
+          type = 'hopo';
+        }
+      }
+
+      if (usedLanes.has(lane)) continue;
+      usedLanes.add(lane);
+
+      reduced.push({
+        ...orig,
+        id: `red-${spec.difficulty}-${tick}-${lane}`,
+        lane,
+        difficulty: spec.difficulty,
+        type,
+      });
+    }
+
+    if (usedLanes.size > 0) {
+      lastKeptTick = tick;
+    }
+  }
+
+  return reduced;
+}
+
+/**
+ * Generates Hard, Medium, and Easy charts from the instrument's Expert track,
+ * replacing lower difficulties of `instrument` while leaving Expert and other instruments intact.
+ */
+export function generateLowerDifficulties(
+  allNotes: Note[],
+  instrument: Note['instrument'],
+  ticksPerBeat: number = 192
+): Note[] {
+  if (instrument === 'vocals') return allNotes;
+
+  const expertNotes = allNotes
+    .filter((n) => n.instrument === instrument && n.difficulty === 'expert')
+    .sort((a, b) => a.tick - b.tick || a.lane - b.lane);
+
+  if (expertNotes.length === 0) return allNotes;
+
+  const preserved = allNotes.filter(
+    (n) => !(n.instrument === instrument && n.difficulty !== 'expert')
+  );
+
+  const specs: ReductionSpec[] = [
+    {
+      difficulty: 'hard',
+      maxLane: 4,
+      minGapTicks: Math.max(24, Math.round(ticksPerBeat * 0.5)),
+      maxChordSize: 2,
+      downbeatChordsOnly: false,
+      stripTap: true,
+      stripHopo: false,
+      stripOpen: false,
+      keepSolo: true,
+    },
+    {
+      difficulty: 'medium',
+      maxLane: 3,
+      minGapTicks: Math.max(48, Math.round(ticksPerBeat)),
+      maxChordSize: 2,
+      downbeatChordsOnly: true,
+      stripTap: true,
+      stripHopo: true,
+      stripOpen: true,
+      keepSolo: false,
+    },
+    {
+      difficulty: 'easy',
+      maxLane: 2,
+      minGapTicks: Math.max(96, Math.round(ticksPerBeat * 1.5)),
+      maxChordSize: 1,
+      downbeatChordsOnly: true,
+      stripTap: true,
+      stripHopo: true,
+      stripOpen: true,
+      keepSolo: false,
+    },
+  ];
+
+  const generated = specs.flatMap((spec) =>
+    reduceDifficultyTrack(expertNotes, instrument, spec, ticksPerBeat)
+  );
+
+  return deduplicateAndSortNotes([...preserved, ...generated]);
+}

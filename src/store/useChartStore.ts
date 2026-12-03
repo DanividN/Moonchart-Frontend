@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { audioEngine } from '../core/audio/audioEngine';
 import type { AuthUser } from '../core/api';
+import type { ChartSection } from '../core/chartExporter';
+import { generateLowerDifficulties } from '../core/chartHelpers';
 import type { ParsedChartData } from '../core/chartImporter';
 import type { ParseResult } from '../core/parser/chartParser';
 import {
@@ -50,6 +52,7 @@ interface ChartState {
   bpm: number;
   bpms: BPMChange[];
   timeSignatures: TimeSignatureChange[];
+  sections: ChartSection[];
   ticksPerBeat: number; // Defaults to 192 ticks per beat
   songName: string;
   audioFile: File | null;
@@ -57,6 +60,7 @@ interface ChartState {
   
   // --- Editor State ---
   isPlaying: boolean;
+  isPlaytestMode: boolean;
   currentTick: number;
   zoomX: number; // pitch spacing / lane width zoom
   zoomY: number; // horizontal grid height / tick density zoom
@@ -121,6 +125,7 @@ interface ChartState {
 
   // --- Actions ---
   togglePlay: () => void;
+  togglePlaytestMode: () => void;
   setPlaybackSpeed: (speed: number) => void;
   toggleMetronome: () => void;
   toggleClap: () => void;
@@ -145,6 +150,9 @@ interface ChartState {
   addTimeSignatureChange: (tick: number, numerator: number, denominator: number) => void;
   removeTimeSignatureChange: (tick: number) => void;
   setBaseTimeSignature: (numerator: number, denominator: number) => void;
+  addSection: (tick: number, name: string) => void;
+  removeSection: (tick: number) => void;
+  generateDifficultiesFromExpert: () => boolean;
   updateNoteDuration: (id: string, duration: number) => void;
   updateMetadata: (meta: Partial<ChartState['metadata']>) => void;
   setLyricsText: (text: string) => void;
@@ -191,11 +199,27 @@ interface ChartState {
   loadStemFile: (stem: string, file: File) => void;
 }
 
+const RESET_SESSION_MEDIA_STATE = {
+  audioFile: null,
+  masterAssetId: null,
+  masterAssetFile: null,
+  processingJobId: null,
+  processingStatus: 'idle' as const,
+  isStemsLoaded: false,
+  activeCloudProjectId: null,
+  activeCloudProjectTitle: null,
+  coverFile: null,
+  videoFile: null,
+  isPlaying: false,
+  currentTick: 0,
+};
+
 export const useChartStore = create<ChartState>((set, get) => ({
   notes: [],
   bpm: 120,
   bpms: [{ tick: 0, bpm: 120 }],
   timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
+  sections: [],
   ticksPerBeat: 192,
   songName: 'demo_song.wav',
   audioFile: null,
@@ -216,6 +240,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
   
 
   isPlaying: false,
+  isPlaytestMode: false,
   currentTick: 0,
   zoomX: 1,
   zoomY: 1,
@@ -285,13 +310,13 @@ export const useChartStore = create<ChartState>((set, get) => ({
   setActiveInstrument: (inst) => set({ activeInstrument: inst }),
   setActiveDifficulty: (diff) => set({ activeDifficulty: diff }),
   setSnapToGrid: (snap) => set({ snapToGrid: snap }),
-  setSongName: (name) => set({ songName: name }),
-  setLyricsText: (text) => set({ lyricsText: text }),
+  setSongName: (name) => set({ songName: name, hasUnsavedChanges: true }),
+  setLyricsText: (text) => set({ lyricsText: text, hasUnsavedChanges: true }),
   updateNoteLyric: (id, lyric) => {
     const existing = get().notes.find(n => n.id === id);
     if (!existing || existing.lyric === lyric) return;
     get().pushHistory();
-    set((state) => ({ notes: state.notes.map(n => n.id === id ? { ...n, lyric } : n) }));
+    set((state) => ({ notes: state.notes.map(n => n.id === id ? { ...n, lyric } : n), hasUnsavedChanges: true }));
   },
   toggleVocalPhraseMarker: (id, field) => {
     const existing = get().notes.find((n) => n.id === id);
@@ -311,10 +336,16 @@ export const useChartStore = create<ChartState>((set, get) => ({
       songName: file ? file.name : 'demo_song.wav',
       masterAssetId: null,
       masterAssetFile: null,
-      metadata: { ...state.metadata, name: cleanName }
+      processingJobId: null,
+      processingStatus: 'idle',
+      isStemsLoaded: false,
+      metadata: { ...state.metadata, name: cleanName },
+      hasUnsavedChanges: true,
     }));
     if (file) {
       audioEngine.setFile(file);
+    } else {
+      audioEngine.clearMedia?.();
     }
   },
   updateMetadata: (meta) => set((state) => ({ metadata: { ...state.metadata, ...meta }, hasUnsavedChanges: true })),
@@ -357,6 +388,31 @@ export const useChartStore = create<ChartState>((set, get) => ({
     ]);
     return { timeSignatures: nextTS, hasUnsavedChanges: true };
   }),
+  addSection: (tick, name) => set((state) => {
+    const cleanName = name.trim();
+    if (!cleanName) return state;
+    const safeTick = Math.max(0, Math.round(tick));
+    const nextSections = [
+      ...state.sections.filter((s) => s.tick !== safeTick),
+      { tick: safeTick, name: cleanName },
+    ].sort((a, b) => a.tick - b.tick);
+    return { sections: nextSections, hasUnsavedChanges: true };
+  }),
+  removeSection: (tick) => set((state) => ({
+    sections: state.sections.filter((s) => s.tick !== tick),
+    hasUnsavedChanges: true,
+  })),
+  generateDifficultiesFromExpert: () => {
+    const { notes, activeInstrument, ticksPerBeat } = get();
+    if (activeInstrument === 'vocals') return false;
+    const hasExpert = notes.some((n) => n.instrument === activeInstrument && n.difficulty === 'expert');
+    if (!hasExpert) return false;
+    get().pushHistory();
+    const nextNotes = generateLowerDifficulties(notes, activeInstrument, ticksPerBeat);
+    set({ notes: nextNotes, hasUnsavedChanges: true });
+    return true;
+  },
+  togglePlaytestMode: () => set((state) => ({ isPlaytestMode: !state.isPlaytestMode })),
   setActiveNoteType: (type) => set({ activeNoteType: type }),
   setActiveSustainDuration: (dur) => set({ activeSustainDuration: dur }),
   setCoverFile: (file) => set({ coverFile: file }),
@@ -502,6 +558,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
   },
 
   importChartData: (data) => {
+    audioEngine.clearMedia?.();
     set((state) => {
       const hasCurrentTrackNotes = data.notes.some(
         (n) => n.instrument === state.activeInstrument && n.difficulty === state.activeDifficulty
@@ -533,19 +590,24 @@ export const useChartStore = create<ChartState>((set, get) => ({
           ? data.timeSignatures
           : [{ tick: 0, numerator: 4, denominator: 4 }]
       );
+      const incomingSections =
+        'sections' in data && Array.isArray(data.sections)
+          ? [...data.sections].sort((a, b) => a.tick - b.tick)
+          : [];
 
       return {
+        ...RESET_SESSION_MEDIA_STATE,
         notes: data.notes,
         bpm: clampedBpms[0].bpm,
         bpms: clampedBpms,
         timeSignatures: incomingTimeSignatures,
+        sections: incomingSections,
         ticksPerBeat: incomingTicksPerBeat,
         metadata: { ...state.metadata, ...data.metadata },
         lyricsText: incomingLyrics,
         activeInstrument: fallbackNote ? fallbackNote.instrument : state.activeInstrument,
         activeDifficulty: fallbackNote ? fallbackNote.difficulty : state.activeDifficulty,
-        currentTick: 0,
-        aiSuggestions: [],
+        validationWarnings: [],
         historyPast: [],
         historyFuture: [],
         hasUnsavedChanges: false,
@@ -698,10 +760,11 @@ export const useChartStore = create<ChartState>((set, get) => ({
     const state = get();
     // We explicitly extract what we want to save
     const projectData = {
-      version: '1.2',
+      version: '1.3',
       notes: state.notes,
       bpms: state.bpms,
       timeSignatures: state.timeSignatures,
+      sections: state.sections,
       ticksPerBeat: state.ticksPerBeat,
       songName: state.songName,
       metadata: state.metadata,
@@ -734,11 +797,15 @@ export const useChartStore = create<ChartState>((set, get) => ({
           : [{ tick: 0, numerator: 4, denominator: 4 }]
       );
 
+      audioEngine.clearMedia?.();
+
       set({
+        ...RESET_SESSION_MEDIA_STATE,
         notes: parsed.notes,
         bpm: loadedBpms[0].bpm,
         bpms: loadedBpms,
         timeSignatures: loadedTimeSignatures,
+        sections: Array.isArray(parsed.sections) ? parsed.sections : [],
         ticksPerBeat: parsed.ticksPerBeat || 192,
         songName: parsed.songName || 'demo_song.wav',
         metadata: parsed.metadata,
@@ -748,11 +815,8 @@ export const useChartStore = create<ChartState>((set, get) => ({
         validationWarnings: parsed.validationWarnings || [],
         aiSuggestions: parsed.aiSuggestions || [],
         lyricsText: parsed.lyricsText || '',
-        // Reset volatile state
         historyPast: [],
         historyFuture: [],
-        isPlaying: false,
-        currentTick: 0,
         hasUnsavedChanges: false,
       });
       return true;

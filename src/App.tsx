@@ -30,6 +30,7 @@ const App: React.FC = () => {
     bpm,
     bpms,
     timeSignatures,
+    sections,
     ticksPerBeat,
     currentTick,
     songName, 
@@ -71,28 +72,35 @@ const App: React.FC = () => {
     setBpmDraft(String(bpm));
   }, [bpm]);
 
-  // Restore local autosave draft on initial mount if workspace is empty
+  // Restore local autosave draft on initial mount if workspace is untouched
   useEffect(() => {
     const draft = loadDraftFromStorage();
     if (!draft) return;
     try {
-      const parsed = JSON.parse(draft.projectJson) as { notes?: unknown[] };
-      if (Array.isArray(parsed.notes) && parsed.notes.length > 0 && useChartStore.getState().notes.length === 0) {
-        useChartStore.getState().loadProject(draft.projectJson);
+      const parsed = JSON.parse(draft.projectJson) as { notes?: unknown[]; metadata?: Record<string, unknown> };
+      const currentState = useChartStore.getState();
+      if (
+        Array.isArray(parsed.notes) &&
+        parsed.metadata &&
+        typeof parsed.metadata === 'object' &&
+        !currentState.hasUnsavedChanges &&
+        currentState.notes.length === 0
+      ) {
+        currentState.loadProject(draft.projectJson);
       }
     } catch {
       // Ignore malformed autosave draft
     }
   }, []);
 
-  // Debounced autosave to localStorage
+  // Debounced autosave to localStorage for all exported project fields (even before the first note)
   useEffect(() => {
-    if (!hasUnsavedChanges && notes.length === 0) return;
+    if (!hasUnsavedChanges) return;
     const timer = setTimeout(() => {
       saveDraftToStorage(useChartStore.getState().exportProject());
     }, 1000);
     return () => clearTimeout(timer);
-  }, [notes, bpms, metadata, lyricsText, hasUnsavedChanges]);
+  }, [notes, bpms, timeSignatures, sections, metadata, lyricsText, hasUnsavedChanges]);
 
   // Warn before closing tab if there are unsaved changes
   useEffect(() => {
@@ -278,19 +286,22 @@ const App: React.FC = () => {
       const JSZip = (await import('jszip')).default;
       const zip = new JSZip();
 
+      const { bpms: activeBpms, timeSignatures: activeTS, sections: activeSections } = useChartStore.getState();
+
       // 1. Generate notes file (chart or mid)
       if (exportFormat === 'chart') {
         const chartContent = exportToChartFile(
           notes,
-          bpms,
+          activeBpms,
           activeMeta,
           activeDifficulty,
           ticksPerBeat,
-          timeSignatures
+          activeTS,
+          activeSections
         );
         zip.file("notes.chart", chartContent);
       } else {
-        const midiContent = exportToMidiFile(notes, bpms, activeMeta, ticksPerBeat, timeSignatures);
+        const midiContent = exportToMidiFile(notes, activeBpms, activeMeta, ticksPerBeat, activeTS);
         zip.file("notes.mid", midiContent);
       }
 

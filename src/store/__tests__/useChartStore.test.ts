@@ -13,6 +13,7 @@ vi.mock('../../core/audio/audioEngine', () => ({
     setStemVolume: vi.fn(),
     setPlaybackRate: vi.fn(),
     setFile: vi.fn(),
+    clearMedia: vi.fn(),
   },
 }));
 
@@ -313,6 +314,112 @@ describe('useChartStore', () => {
       const updated = useChartStore.getState().notes.find((n) => n.id === voc.id);
       expect(updated?.phraseStart).toBe(true);
       expect(updated?.phraseEnd).toBe(true);
+    });
+
+    it('manages sections, Playtest toggle, and generateDifficultiesFromExpert', () => {
+      const store = useChartStore.getState();
+      store.addSection(0, 'Intro');
+      store.addSection(768, 'Chorus');
+      expect(useChartStore.getState().sections).toEqual([
+        { tick: 0, name: 'Intro' },
+        { tick: 768, name: 'Chorus' },
+      ]);
+
+      store.togglePlaytestMode();
+      expect(useChartStore.getState().isPlaytestMode).toBe(true);
+      store.togglePlaytestMode();
+
+      store.setActiveInstrument('guitar');
+      store.setActiveDifficulty('expert');
+      store.addNote({ tick: 0, lane: 4, duration: 0, type: 'tap' });
+      store.addNote({ tick: 192, lane: 3, duration: 0, type: 'strum' });
+      expect(store.generateDifficultiesFromExpert()).toBe(true);
+
+      const allGuitar = useChartStore.getState().notes.filter((n) => n.instrument === 'guitar');
+      expect(allGuitar.some((n) => n.difficulty === 'hard')).toBe(true);
+      expect(allGuitar.some((n) => n.difficulty === 'medium')).toBe(true);
+      expect(allGuitar.some((n) => n.difficulty === 'easy')).toBe(true);
+
+      const saved = useChartStore.getState().exportProject();
+      store.removeSection(768);
+      expect(useChartStore.getState().sections).toHaveLength(1);
+      expect(useChartStore.getState().loadProject(saved)).toBe(true);
+      expect(useChartStore.getState().sections).toHaveLength(2);
+    });
+
+    it('clears previous cloud project, audio, and job state on loadProject and importChartData', () => {
+      const dummyAudio = new File(['wav'], 'old_song.wav', { type: 'audio/wav' });
+      useChartStore.setState({
+        activeCloudProjectId: 'cloud-project-A',
+        activeCloudProjectTitle: 'Cloud Song A',
+        audioFile: dummyAudio,
+        masterAssetId: 'asset-A',
+        masterAssetFile: dummyAudio,
+        processingJobId: 'job-A',
+        processingStatus: 'completed',
+        isStemsLoaded: true,
+        isPlaying: true,
+      });
+
+      // Loading a local 0-note project preserves BPM/TimeSignatures/Sections and clears old cloud/audio state
+      const localDraft = JSON.stringify({
+        version: '1.3',
+        notes: [],
+        bpms: [{ tick: 0, bpm: 142 }],
+        timeSignatures: [{ tick: 0, numerator: 3, denominator: 4 }],
+        sections: [{ tick: 0, name: 'Intro' }],
+        metadata: {
+          name: 'Local B',
+          artist: 'Artist B',
+          album: 'Album B',
+          charter: 'Tester',
+          year: '2026',
+          genre: 'Pop',
+          diff_guitar: 2,
+          diff_bass: 2,
+          diff_drums: 2,
+          diff_vocals: 1,
+          diff_band: 2,
+        },
+      });
+
+      expect(useChartStore.getState().loadProject(localDraft)).toBe(true);
+      const afterLoad = useChartStore.getState();
+      expect(afterLoad.activeCloudProjectId).toBeNull();
+      expect(afterLoad.activeCloudProjectTitle).toBeNull();
+      expect(afterLoad.audioFile).toBeNull();
+      expect(afterLoad.masterAssetId).toBeNull();
+      expect(afterLoad.processingJobId).toBeNull();
+      expect(afterLoad.isStemsLoaded).toBe(false);
+      expect(afterLoad.isPlaying).toBe(false);
+      expect(afterLoad.bpm).toBe(142);
+      expect(afterLoad.sections).toEqual([{ tick: 0, name: 'Intro' }]);
+
+      // Re-attach cloud/audio state and verify importChartData also resets it cleanly
+      useChartStore.setState({
+        activeCloudProjectId: 'cloud-project-A',
+        audioFile: dummyAudio,
+        processingJobId: 'job-A',
+      });
+      useChartStore.getState().importChartData({
+        notes: [],
+        bpm: 128,
+        ticksPerBeat: 192,
+        metadata: { name: 'Imported Chart' },
+        lyricsText: '',
+      });
+      expect(useChartStore.getState().activeCloudProjectId).toBeNull();
+      expect(useChartStore.getState().audioFile).toBeNull();
+      expect(useChartStore.getState().processingJobId).toBeNull();
+      expect(audioEngine.clearMedia).toHaveBeenCalled();
+
+      // Mutations on 0-note charts mark hasUnsavedChanges so autosave preserves pre-note work
+      useChartStore.setState({ hasUnsavedChanges: false });
+      useChartStore.getState().addTimeSignatureChange(576, 6, 8);
+      expect(useChartStore.getState().hasUnsavedChanges).toBe(true);
+      useChartStore.setState({ hasUnsavedChanges: false });
+      useChartStore.getState().addSection(192, 'Verse');
+      expect(useChartStore.getState().hasUnsavedChanges).toBe(true);
     });
   });
 });

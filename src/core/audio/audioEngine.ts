@@ -86,6 +86,27 @@ class AudioEngine {
     };
   }
 
+  public clearMedia() {
+    this.pause();
+    this.clearStems();
+
+    if (this.audioObjectUrl) {
+      URL.revokeObjectURL(this.audioObjectUrl);
+      this.audioObjectUrl = null;
+    }
+    this.audio = null;
+    this.audioSourceNode = null;
+    this.masterFile = null;
+    this.decodedBuffer = null;
+    this.waveformPeaks = [];
+    this.updateWaveformFromBuffer(null);
+    this.currentTime = 0;
+    this.baseSongTime = 0;
+    if (this.onTimeUpdateCallback) {
+      this.onTimeUpdateCallback(0);
+    }
+  }
+
   public setFile(file: File) {
     this.initContext();
     this.clearStems();

@@ -21,10 +21,12 @@ describe('chartImporter', () => {
 }
 [Events]
 {
+  0 = E "section Intro"
   192 = E "phrase_start"
   192 = E "lyric Ayer"
   384 = E "lyric hora"
   480 = E "phrase_end"
+  768 = E "section Solo"
 }
 [ExpertSingle]
 {
@@ -59,6 +61,10 @@ describe('chartImporter', () => {
       genre: 'Pop',
     });
     expect(parsed.lyricsText).toBe('Ayer hora');
+    expect(parsed.sections).toEqual([
+      { tick: 0, name: 'Intro' },
+      { tick: 768, name: 'Solo' },
+    ]);
 
     const vocals = parsed.notes.filter((n) => n.instrument === 'vocals');
     expect(vocals).toHaveLength(2);

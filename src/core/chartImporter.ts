@@ -1,4 +1,4 @@
-import type { ChartMetadata } from './chartExporter';
+import type { ChartMetadata, ChartSection } from './chartExporter';
 import type { Note } from '../store/useChartStore';
 import {
   BPMChange,
@@ -12,6 +12,7 @@ export interface ParsedChartData {
   bpm: number;
   bpms?: BPMChange[];
   timeSignatures?: TimeSignatureChange[];
+  sections?: ChartSection[];
   ticksPerBeat: number;
   metadata: Partial<ChartMetadata>;
   lyricsText: string;
@@ -56,6 +57,7 @@ export function parseChartFile(content: string): ParsedChartData {
   const metadata: Partial<ChartMetadata> = {};
   const notes: Note[] = [];
   const lyricWords: string[] = [];
+  const sections: ChartSection[] = [];
 
   // Track-level pending flags (N 5 0 = hopo, N 6 0 = tap, N 66/67/68 0 = Pro Drums cymbals)
   let currentTrackNotes: Note[] = [];
@@ -204,6 +206,11 @@ export function parseChartFile(content: string): ParsedChartData {
           }
         }
         vocalPhrasePendingStart = false;
+      } else if (eventBody.startsWith('section ')) {
+        const secName = eventBody.slice('section '.length).trim();
+        if (secName) {
+          sections.push({ tick: Math.max(0, tick), name: secName });
+        }
       } else if (eventBody.startsWith('lyric ')) {
         const lyric = eventBody.slice('lyric '.length).trim();
         if (lyric) {
@@ -302,6 +309,7 @@ export function parseChartFile(content: string): ParsedChartData {
     bpm: normalizedBpms[0].bpm,
     bpms: normalizedBpms,
     timeSignatures: normalizedTimeSignatures,
+    sections: sections.sort((a, b) => a.tick - b.tick),
     ticksPerBeat,
     metadata,
     lyricsText: lyricWords.join(' '),

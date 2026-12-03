@@ -7,6 +7,11 @@ import {
   tickToSeconds,
 } from './utils/timeUtils';
 
+export interface ChartSection {
+  tick: number;
+  name: string;
+}
+
 export interface ChartMetadata {
   name: string;
   artist: string;
@@ -49,7 +54,8 @@ export function exportToChartFile(
   activeMeta: ChartMetadata,
   activeDifficulty: Difficulty = 'expert',
   resolution: number = 192,
-  timeSignatures?: TimeSignatureChange[]
+  timeSignatures?: TimeSignatureChange[],
+  sections?: ChartSection[]
 ): string {
   const bpmsList = resolveBpmsList(bpmOrBpms);
   const tsList = normalizeTimeSignatures(timeSignatures);
@@ -102,7 +108,18 @@ export function exportToChartFile(
 
   vocalNotes = [...vocalNotes].sort((a, b) => a.tick - b.tick);
 
-  output += `[Events]\n{\n`;
+  const eventLines: Array<{ tick: number; line: string }> = [];
+
+  const normalizedSections = [...(sections || [])]
+    .filter((s) => s.name && s.name.trim())
+    .sort((a, b) => a.tick - b.tick);
+  for (const sec of normalizedSections) {
+    eventLines.push({
+      tick: Math.max(0, Math.round(sec.tick)),
+      line: `  ${Math.max(0, Math.round(sec.tick))} = E "section ${sanitizeQuotedValue(sec.name.trim())}"`,
+    });
+  }
+
   if (vocalNotes.length > 0) {
     let isPhraseActive = false;
     let wordsInPhrase = 0;
@@ -120,20 +137,20 @@ export function exportToChartFile(
       if (shouldStartNewPhrase) {
         if (isPhraseActive && prevNote) {
           const endTick = prevNote.tick + (prevNote.duration || 96);
-          output += `  ${endTick} = E "phrase_end"\n`;
+          eventLines.push({ tick: endTick, line: `  ${endTick} = E "phrase_end"` });
         }
-        output += `  ${note.tick} = E "phrase_start"\n`;
+        eventLines.push({ tick: note.tick, line: `  ${note.tick} = E "phrase_start"` });
         isPhraseActive = true;
         wordsInPhrase = 0;
       }
 
       const lyricText = sanitizeQuotedValue(note.lyric || 'la');
-      output += `  ${note.tick} = E "lyric ${lyricText}"\n`;
+      eventLines.push({ tick: note.tick, line: `  ${note.tick} = E "lyric ${lyricText}"` });
       wordsInPhrase++;
 
       if (note.phraseEnd || (note.phraseEnd === undefined && i === vocalNotes.length - 1)) {
         const endTick = note.tick + (note.duration || 96);
-        output += `  ${endTick} = E "phrase_end"\n`;
+        eventLines.push({ tick: endTick, line: `  ${endTick} = E "phrase_end"` });
         isPhraseActive = false;
       }
     }
@@ -141,10 +158,12 @@ export function exportToChartFile(
     if (isPhraseActive) {
       const lastNote = vocalNotes[vocalNotes.length - 1];
       const endTick = lastNote.tick + (lastNote.duration || 96);
-      output += `  ${endTick} = E "phrase_end"\n`;
+      eventLines.push({ tick: endTick, line: `  ${endTick} = E "phrase_end"` });
     }
   }
-  output += `}\n`;
+
+  eventLines.sort((a, b) => a.tick - b.tick);
+  output += `[Events]\n{\n${eventLines.length > 0 ? `${eventLines.map((e) => e.line).join('\n')}\n` : ''}}\n`;
 
   // 2. Define the difficulty levels and instrument mappings
   const difficulties: ReadonlyArray<{ key: Difficulty; label: string }> = [

@@ -4,12 +4,13 @@ import { HoverTip } from './HoverTip';
 import { 
   Play, Pause, Undo2, Redo2, Grid, ZoomIn, ZoomOut, 
   MousePointer, Pencil, Eraser, Guitar, Music, Drum, HelpCircle, LucideIcon,
-  Gauge, Bell, Volume2
+  Gauge, Bell, Volume2, Gamepad2
 } from 'lucide-react';
 
 export const Toolbar: React.FC = () => {
   const {
     isPlaying,
+    isPlaytestMode,
     playbackSpeed,
     metronomeEnabled,
     clapEnabled,
@@ -20,6 +21,7 @@ export const Toolbar: React.FC = () => {
     activeDifficulty,
     snapToGrid,
     togglePlay,
+    togglePlaytestMode,
     setPlaybackSpeed,
     toggleMetronome,
     toggleClap,
@@ -131,6 +133,20 @@ export const Toolbar: React.FC = () => {
             }`}
           >
             <Volume2 size={14} />
+          </button>
+        </HoverTip>
+        <HoverTip label={isPlaytestMode ? 'Salir de Modo Playtest' : 'Modo Playtest en vivo (Teclas A S J K L)'}>
+          <button
+            onClick={togglePlaytestMode}
+            aria-label="Modo Playtest"
+            className={`p-1.5 rounded-lg border transition-all flex items-center gap-1 text-[11px] font-bold cursor-pointer ${
+              isPlaytestMode
+                ? 'bg-emerald-600 border-emerald-400 text-white shadow-lg shadow-emerald-500/20'
+                : 'bg-zinc-900 border-dark-border text-dark-muted hover:text-dark-text'
+            }`}
+          >
+            <Gamepad2 size={14} />
+            <span className="hidden 2xl:inline">Playtest</span>
           </button>
         </HoverTip>
       </div>

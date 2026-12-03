@@ -177,7 +177,11 @@ export function exportToChartFile(
             output += `  ${note.tick} = N ${note.lane} ${note.duration}\n`;
           } else {
             output += `  ${note.tick} = N ${note.lane} ${note.duration}\n`;
-            if (note.type === 'hopo') {
+            if (instKey === 'drums') {
+              if (note.type === 'cymbal' && note.lane >= 2 && note.lane <= 4) {
+                output += `  ${note.tick} = N ${64 + note.lane} 0\n`;
+              }
+            } else if (note.type === 'hopo') {
               output += `  ${note.tick} = N 5 0\n`;
             } else if (note.type === 'tap') {
               output += `  ${note.tick} = N 6 0\n`;

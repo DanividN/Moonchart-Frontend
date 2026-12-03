@@ -18,7 +18,7 @@ export interface Note {
   duration: number;
   difficulty: 'easy' | 'medium' | 'hard' | 'expert';
   instrument: 'guitar' | 'bass' | 'drums' | 'vocals';
-  type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'star_power' | 'solo';
+  type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'cymbal' | 'star_power' | 'solo';
   lyric?: string;
   phraseStart?: boolean;
   phraseEnd?: boolean;
@@ -31,7 +31,7 @@ export interface AISuggestion {
   confidence: number;
   reason: string;
   duration?: number;
-  type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'star_power' | 'solo';
+  type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'cymbal' | 'star_power' | 'solo';
   lyric?: string;
   phraseStart?: boolean;
   phraseEnd?: boolean;
@@ -65,7 +65,7 @@ interface ChartState {
   activeInstrument: 'guitar' | 'bass' | 'drums' | 'vocals';
   activeDifficulty: 'easy' | 'medium' | 'hard' | 'expert';
   snapToGrid: boolean;
-  activeNoteType: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'star_power' | 'solo';
+  activeNoteType: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'cymbal' | 'star_power' | 'solo';
   activeSustainDuration: number;
   
   // Custom Assets
@@ -137,7 +137,7 @@ interface ChartState {
   setStemVolume: (stem: 'song' | 'guitar' | 'bass' | 'drums' | 'vocals' | 'backing', vol: number) => void;
   setSongName: (name: string) => void;
   setAudioFile: (file: File | null) => void;
-  setActiveNoteType: (type: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'star_power' | 'solo') => void;
+  setActiveNoteType: (type: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'cymbal' | 'star_power' | 'solo') => void;
   setActiveSustainDuration: (dur: number) => void;
   addBPMChange: (tick: number, bpm: number) => void;
   removeBPMChange: (tick: number) => void;
@@ -149,6 +149,7 @@ interface ChartState {
   updateMetadata: (meta: Partial<ChartState['metadata']>) => void;
   setLyricsText: (text: string) => void;
   updateNoteLyric: (id: string, lyric: string) => void;
+  toggleVocalPhraseMarker: (id: string, field: 'phraseStart' | 'phraseEnd') => void;
   
   setCoverFile: (file: File | null) => void;
   setVideoFile: (file: File | null) => void;
@@ -292,6 +293,17 @@ export const useChartStore = create<ChartState>((set, get) => ({
     get().pushHistory();
     set((state) => ({ notes: state.notes.map(n => n.id === id ? { ...n, lyric } : n) }));
   },
+  toggleVocalPhraseMarker: (id, field) => {
+    const existing = get().notes.find((n) => n.id === id);
+    if (!existing) return;
+    get().pushHistory();
+    set((state) => ({
+      notes: state.notes.map((n) =>
+        n.id === id ? { ...n, [field]: !n[field] } : n
+      ),
+      hasUnsavedChanges: true,
+    }));
+  },
   setAudioFile: (file) => {
     const cleanName = file ? file.name.replace(/\.[^/.]+$/, "") : 'demo_song';
     set((state) => ({ 
@@ -433,9 +445,19 @@ export const useChartStore = create<ChartState>((set, get) => ({
 
   addNote: (noteData) => {
     get().pushHistory();
-    const defaultNoteType = get().activeInstrument === 'drums' && noteData.lane === 0
-      ? 'kick_pedal'
-      : (get().activeInstrument === 'drums' ? 'strum' : get().activeNoteType);
+    const inst = get().activeInstrument;
+    const currType = get().activeNoteType;
+    const isPhrase = currType === 'star_power' || currType === 'solo';
+    const defaultNoteType: Note['type'] =
+      inst === 'drums'
+        ? isPhrase
+          ? currType
+          : noteData.lane === 0
+            ? 'kick_pedal'
+            : currType === 'cymbal' && noteData.lane >= 2 && noteData.lane <= 4
+              ? 'cymbal'
+              : 'strum'
+        : currType;
     const noteType = noteData.type ?? defaultNoteType;
 
     const newNote: Note = {

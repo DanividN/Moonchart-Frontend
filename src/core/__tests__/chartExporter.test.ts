@@ -84,4 +84,25 @@ describe('chartExporter', () => {
     expect(chart).toContain('  0 = TS 3');
     expect(chart).toContain('  1152 = TS 6 3');
   });
+
+  it('exports Pro Drums cymbal markers (N 66/67/68 0) on drum lanes 2..4', () => {
+    const chart = exportToChartFile(
+      [
+        { id: 'd1', tick: 192, lane: 0, duration: 0, difficulty: 'expert', instrument: 'drums', type: 'kick_pedal' },
+        { id: 'd2', tick: 384, lane: 2, duration: 0, difficulty: 'expert', instrument: 'drums', type: 'cymbal' },
+        { id: 'd3', tick: 576, lane: 3, duration: 0, difficulty: 'expert', instrument: 'drums', type: 'strum' },
+        { id: 'd4', tick: 768, lane: 4, duration: 0, difficulty: 'expert', instrument: 'drums', type: 'cymbal' },
+      ],
+      120,
+      baseMeta,
+      'expert',
+      192
+    );
+
+    expect(chart).toContain('[ExpertDrums]');
+    expect(chart).toContain('  384 = N 2 0\n  384 = N 66 0');
+    expect(chart).toContain('  576 = N 3 0');
+    expect(chart).not.toContain('  576 = N 67 0');
+    expect(chart).toContain('  768 = N 4 0\n  768 = N 68 0');
+  });
 });

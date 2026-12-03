@@ -122,23 +122,28 @@ export const exportToMidiFile = (
           trackEvents.push({ tick: note.tick + note.duration, event: { type: 'noteOff', channel: 0, noteNumber: 103, velocity: 0 } });
         } else {
           // Normal note
-          const noteNumber = base + note.lane; // lane 0=green, 1=red, etc.
+          const noteNumber = base + note.lane; // lane 0=green/kick, 1=red, etc.
           trackEvents.push({ tick: note.tick, event: { type: 'noteOn', channel: 0, noteNumber, velocity: 100 } });
           trackEvents.push({ tick: note.tick + note.duration, event: { type: 'noteOff', channel: 0, noteNumber, velocity: 0 } });
-          
-          // HOPo and Tap markers (Rockband style)
-          // Usually HOPOs are forced by note 65, 77, 89, 101 or by specific velocity/distance
-          // Wait, for simplicity we can just write the standard notes as Magma will auto-HOPO based on distance,
-          // or force HOPO with 101 for Expert, etc.
-          // Let's add force HOPO/Strum if explicit
-          if (note.type === 'hopo') {
-            const forceHopoNote = base + 5; // e.g. 101 for Expert
-            trackEvents.push({ tick: note.tick, event: { type: 'noteOn', channel: 0, noteNumber: forceHopoNote, velocity: 100 } });
-            trackEvents.push({ tick: note.tick + (note.duration || 48), event: { type: 'noteOff', channel: 0, noteNumber: forceHopoNote, velocity: 0 } });
-          } else if (note.type === 'strum') {
-            const forceStrumNote = base + 6; // e.g. 102 for Expert
-            trackEvents.push({ tick: note.tick, event: { type: 'noteOn', channel: 0, noteNumber: forceStrumNote, velocity: 100 } });
-            trackEvents.push({ tick: note.tick + (note.duration || 48), event: { type: 'noteOff', channel: 0, noteNumber: forceStrumNote, velocity: 0 } });
+
+          if (instKey === 'drums') {
+            // Pro Drums MIDI spec: pads 2..4 default to cymbals unless tom markers 110..112 are active
+            if (note.lane >= 2 && note.lane <= 4 && note.type !== 'cymbal') {
+              const tomMarker = 108 + note.lane; // 110=Yellow Tom, 111=Blue Tom, 112=Green Tom
+              trackEvents.push({ tick: note.tick, event: { type: 'noteOn', channel: 0, noteNumber: tomMarker, velocity: 100 } });
+              trackEvents.push({ tick: note.tick + Math.max(24, note.duration), event: { type: 'noteOff', channel: 0, noteNumber: tomMarker, velocity: 0 } });
+            }
+          } else {
+            // Guitar / Bass force HOPO (base+5) / force Strum (base+6)
+            if (note.type === 'hopo') {
+              const forceHopoNote = base + 5; // e.g. 101 for Expert
+              trackEvents.push({ tick: note.tick, event: { type: 'noteOn', channel: 0, noteNumber: forceHopoNote, velocity: 100 } });
+              trackEvents.push({ tick: note.tick + (note.duration || 48), event: { type: 'noteOff', channel: 0, noteNumber: forceHopoNote, velocity: 0 } });
+            } else if (note.type === 'strum') {
+              const forceStrumNote = base + 6; // e.g. 102 for Expert
+              trackEvents.push({ tick: note.tick, event: { type: 'noteOn', channel: 0, noteNumber: forceStrumNote, velocity: 100 } });
+              trackEvents.push({ tick: note.tick + (note.duration || 48), event: { type: 'noteOff', channel: 0, noteNumber: forceStrumNote, velocity: 0 } });
+            }
           }
         }
       }

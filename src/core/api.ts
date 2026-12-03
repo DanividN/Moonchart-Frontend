@@ -80,7 +80,7 @@ export interface JobStatusResponse {
       confidence: number;
       reason: string;
       duration?: number;
-      type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'star_power' | 'solo';
+      type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'cymbal' | 'star_power' | 'solo';
       lyric?: string;
       phraseStart?: boolean;
       phraseEnd?: boolean;

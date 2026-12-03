@@ -41,6 +41,10 @@ describe('chartImporter', () => {
 {
   192 = N 0 0
   384 = N 2 0
+  576 = N 2 0
+  576 = N 66 0
+  768 = N 4 0
+  768 = N 68 0
 }`;
 
     const parsed = parseChartFile(sample);
@@ -71,9 +75,11 @@ describe('chartImporter', () => {
     expect(guitar.find((n) => n.tick === 1152)).toMatchObject({ lane: 7, duration: 96 });
 
     const drums = parsed.notes.filter((n) => n.instrument === 'drums');
-    expect(drums).toHaveLength(2);
+    expect(drums).toHaveLength(4);
     expect(drums.find((n) => n.tick === 192)?.type).toBe('kick_pedal');
     expect(drums.find((n) => n.tick === 384)?.type).toBe('strum');
+    expect(drums.find((n) => n.tick === 576)?.type).toBe('cymbal');
+    expect(drums.find((n) => n.tick === 768)?.type).toBe('cymbal');
   });
 
   it('round-trips notes cleanly through exportToChartFile -> parseChartFile', () => {

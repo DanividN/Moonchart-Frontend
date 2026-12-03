@@ -295,5 +295,24 @@ describe('useChartStore', () => {
         { tick: 1152, numerator: 6, denominator: 8 },
       ]);
     });
+
+    it('supports Pro Drums cymbal coercion and toggleVocalPhraseMarker', () => {
+      const store = useChartStore.getState();
+      store.setActiveInstrument('drums');
+      store.setActiveNoteType('cymbal');
+
+      const snare = store.addNote({ tick: 192, lane: 1, duration: 0 });
+      const crash = store.addNote({ tick: 384, lane: 4, duration: 0 });
+      expect(snare.type).toBe('strum'); // Snare lane 1 cannot become a cymbal
+      expect(crash.type).toBe('cymbal');
+
+      store.setActiveInstrument('vocals');
+      const voc = store.addNote({ tick: 576, lane: 0, duration: 96, lyric: 'Hola' });
+      store.toggleVocalPhraseMarker(voc.id, 'phraseStart');
+      store.toggleVocalPhraseMarker(voc.id, 'phraseEnd');
+      const updated = useChartStore.getState().notes.find((n) => n.id === voc.id);
+      expect(updated?.phraseStart).toBe(true);
+      expect(updated?.phraseEnd).toBe(true);
+    });
   });
 });

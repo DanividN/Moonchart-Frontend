@@ -1,4 +1,5 @@
 import type { Note } from '../store/useChartStore';
+import { BPMChange, tickToSeconds } from './utils/timeUtils';
 
 export interface NotePosition {
   tick: number;
@@ -213,9 +214,11 @@ export function pasteNotesAtTick(params: {
     const noteType =
       activeInstrument === 'drums' && lane === 0 && !isPhrase
         ? 'kick_pedal'
-        : lane === 7 && !isPhrase
-          ? 'open'
-          : item.type;
+        : activeInstrument === 'drums' && lane === 1 && item.type === 'cymbal'
+          ? 'strum'
+          : lane === 7 && !isPhrase
+            ? 'open'
+            : item.type;
 
     updated = updated.filter((n) => {
       if (n.instrument !== activeInstrument || n.difficulty !== activeDifficulty || n.tick !== absTick) {
@@ -253,6 +256,19 @@ export function pasteNotesAtTick(params: {
   return { nextNotes: updated, pastedIds };
 }
 
+function deduplicateAndSortNotes(notesList: Note[]): Note[] {
+  const seen = new Set<string>();
+  const result: Note[] = [];
+  for (const n of notesList) {
+    const phraseFlag = n.type === 'star_power' || n.type === 'solo' ? n.type : 'note';
+    const key = `${n.instrument}-${n.difficulty}-${n.tick}-${n.lane}-${phraseFlag}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(n);
+  }
+  return result.sort((a, b) => a.tick - b.tick || a.lane - b.lane);
+}
+
 /**
  * Snaps selected notes' ticks to the nearest grid interval `stepTicks`, deduplicating collisions.
  */
@@ -265,22 +281,100 @@ export function quantizeSelectedNotes(
     return allNotes;
   }
 
-  const seen = new Set<string>();
-  const result: Note[] = [];
-
   const quantized = allNotes.map((n) => {
     if (!selectedIds.has(n.id)) return n;
     const snappedTick = Math.max(0, Math.round(n.tick / stepTicks) * stepTicks);
     return { ...n, tick: snappedTick };
   });
 
-  for (const n of quantized) {
-    const phraseFlag = n.type === 'star_power' || n.type === 'solo' ? n.type : 'note';
-    const key = `${n.instrument}-${n.difficulty}-${n.tick}-${n.lane}-${phraseFlag}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(n);
+  return deduplicateAndSortNotes(quantized);
+}
+
+/**
+ * Mirrors selected fretted notes horizontally across lanes 0..4 (0<->4, 1<->3, 2<->2).
+ */
+export function mirrorSelectedNotes(allNotes: Note[], selectedIds: Set<string>): Note[] {
+  if (selectedIds.size === 0) return allNotes;
+
+  const mirrored = allNotes.map((n) => {
+    if (!selectedIds.has(n.id)) return n;
+    if (n.type === 'star_power' || n.type === 'solo' || n.instrument === 'vocals' || n.lane === 7) {
+      return n;
+    }
+    if (n.instrument === 'drums') {
+      if (n.lane === 0) return n;
+      const flipped = 5 - n.lane; // 1<->4, 2<->3
+      const nextType = flipped === 1 && n.type === 'cymbal' ? 'strum' : n.type;
+      return { ...n, lane: Math.max(1, Math.min(4, flipped)), type: nextType };
+    }
+    if (n.lane >= 0 && n.lane <= 4) {
+      return { ...n, lane: 4 - n.lane };
+    }
+    return n;
+  });
+
+  return deduplicateAndSortNotes(mirrored);
+}
+
+/**
+ * Shifts selected playable notes horizontally by `delta` lanes within instrument bounds.
+ */
+export function shiftSelectedLanes(allNotes: Note[], selectedIds: Set<string>, delta: number): Note[] {
+  if (selectedIds.size === 0 || delta === 0) return allNotes;
+
+  const shifted = allNotes.map((n) => {
+    if (!selectedIds.has(n.id)) return n;
+    if (n.type === 'star_power' || n.type === 'solo' || n.instrument === 'vocals' || n.lane === 7) {
+      return n;
+    }
+    if (n.instrument === 'drums' && n.lane === 0) return n;
+    const minLane = n.instrument === 'drums' ? 1 : 0;
+    const nextLane = Math.max(minLane, Math.min(4, n.lane + delta));
+    const nextType = n.instrument === 'drums' && nextLane === 1 && n.type === 'cymbal' ? 'strum' : n.type;
+    return { ...n, lane: nextLane, type: nextType };
+  });
+
+  return deduplicateAndSortNotes(shifted);
+}
+
+export interface TrackStats {
+  totalNotes: number;
+  peakNps: number;
+  avgNps: number;
+}
+
+/**
+ * Computes playable note count, 1-second peak NPS, and average NPS for the visible track.
+ */
+export function calculateTrackStats(
+  visibleNotes: Note[],
+  bpms: BPMChange[],
+  ticksPerBeat: number
+): TrackStats {
+  const playable = visibleNotes
+    .filter((n) => n.type !== 'star_power' && n.type !== 'solo')
+    .sort((a, b) => a.tick - b.tick);
+
+  const totalNotes = playable.length;
+  if (totalNotes === 0) {
+    return { totalNotes: 0, peakNps: 0, avgNps: 0 };
   }
 
-  return result.sort((a, b) => a.tick - b.tick || a.lane - b.lane);
+  const times = playable.map((n) => tickToSeconds(n.tick, bpms, ticksPerBeat));
+  const span = Math.max(1.0, times[times.length - 1] - times[0]);
+  const avgNps = Math.round((totalNotes / span) * 10) / 10;
+
+  let peakNps = 1;
+  let left = 0;
+  for (let right = 0; right < times.length; right++) {
+    while (times[right] - times[left] > 1.0) {
+      left++;
+    }
+    const windowCount = right - left + 1;
+    if (windowCount > peakNps) {
+      peakNps = windowCount;
+    }
+  }
+
+  return { totalNotes, peakNps, avgNps };
 }

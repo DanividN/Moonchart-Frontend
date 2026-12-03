@@ -1,6 +1,6 @@
 import React from 'react';
 import { useChartStore, Note } from '../../../store/useChartStore';
-import { secondsToTick } from '../../../core/utils/timeUtils';
+import { secondsToTick, tickToSeconds } from '../../../core/utils/timeUtils';
 import {
   Sliders, Cpu, Sparkles, AlertTriangle, Waves,
   Volume2, Activity, Trash2, Check, RefreshCw, Upload, Clock, X, Plus, Edit2
@@ -34,6 +34,9 @@ export const Sidebar: React.FC = () => {
     clearNotes,
     lyricsText,
     setLyricsText,
+    updateNoteLyric,
+    toggleVocalPhraseMarker,
+    removeNote,
     setProcessingJob,
     setMasterAsset,
     setWarnings,
@@ -98,6 +101,17 @@ export const Sidebar: React.FC = () => {
     () => aiSuggestions.filter((s) => s.confidence >= minConfidence),
     [aiSuggestions, minConfidence]
   );
+
+  const vocalTimelineNotes = React.useMemo(
+    () =>
+      activeInstrument === 'vocals'
+        ? notes
+            .filter((n) => n.instrument === 'vocals' && n.difficulty === activeDifficulty)
+            .sort((a, b) => a.tick - b.tick)
+        : [],
+    [notes, activeInstrument, activeDifficulty]
+  );
+  const activeTicksPerBeat = useChartStore((s) => s.ticksPerBeat);
 
   // Clear the stem file if the active instrument changes
   React.useEffect(() => {
@@ -783,6 +797,87 @@ export const Sidebar: React.FC = () => {
                 >
                   ⚡ Sincronizar Estrofas en el Editor
                 </button>
+              </div>
+            )}
+
+            {/* Synchronized Vocal Words & Phrase Editor */}
+            {vocalTimelineNotes.length > 0 && (
+              <div className="pt-2 border-t border-dark-border/60 space-y-1.5">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="font-bold text-cyan-300 uppercase tracking-wider">
+                    Línea Lírica ({vocalTimelineNotes.length})
+                  </span>
+                  <span className="text-[9px] text-dark-muted">I = Inicio · F = Fin frase</span>
+                </div>
+                <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+                  {vocalTimelineNotes.map((vNote) => {
+                    const secLabel = tickToSeconds(vNote.tick, bpms, activeTicksPerBeat).toFixed(1);
+                    return (
+                      <div
+                        key={vNote.id}
+                        className="flex items-center gap-1 bg-zinc-950/90 border border-zinc-800 rounded px-1.5 py-1 text-[10px]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setCurrentTick(vNote.tick)}
+                          title={`Ir al tick ${vNote.tick} (${secLabel}s)`}
+                          className="font-mono text-[9px] text-cyan-400 hover:text-cyan-200 shrink-0 px-1 py-0.5 rounded bg-cyan-950/40 cursor-pointer"
+                        >
+                          {secLabel}s
+                        </button>
+                        <input
+                          type="text"
+                          defaultValue={vNote.lyric || 'la'}
+                          key={`${vNote.id}-${vNote.lyric || ''}`}
+                          onBlur={(e) => {
+                            const nextVal = e.target.value.trim();
+                            if (nextVal && nextVal !== (vNote.lyric || '')) {
+                              updateNoteLyric(vNote.id, nextVal);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              (e.target as HTMLInputElement).blur();
+                            }
+                          }}
+                          className="min-w-0 flex-1 bg-zinc-900 border border-zinc-800 focus:border-cyan-500 rounded px-1.5 py-0.5 text-[10px] text-zinc-100 outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => toggleVocalPhraseMarker(vNote.id, 'phraseStart')}
+                          title="Marcar Inicio de Frase (phrase_start)"
+                          className={`px-1 py-0.5 rounded text-[9px] font-bold cursor-pointer ${
+                            vNote.phraseStart
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-zinc-900 text-zinc-500 hover:text-zinc-200'
+                          }`}
+                        >
+                          I
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleVocalPhraseMarker(vNote.id, 'phraseEnd')}
+                          title="Marcar Fin de Frase (phrase_end)"
+                          className={`px-1 py-0.5 rounded text-[9px] font-bold cursor-pointer ${
+                            vNote.phraseEnd
+                              ? 'bg-amber-600 text-white'
+                              : 'bg-zinc-900 text-zinc-500 hover:text-zinc-200'
+                          }`}
+                        >
+                          F
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeNote(vNote.id)}
+                          title="Eliminar sílaba"
+                          className="text-zinc-500 hover:text-rose-400 p-0.5 cursor-pointer"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>

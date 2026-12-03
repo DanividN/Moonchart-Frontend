@@ -4,13 +4,16 @@ import { Note, useChartStore } from '../../../store/useChartStore';
 import { audioEngine } from '../../../core/audio/audioEngine';
 import type { WaveformEnvelope } from '../../../core/audio/waveform';
 import {
+  calculateTrackStats,
   ClipboardNote,
   copyNotesSelection,
   findNoteAtCanvasPoint,
   isNoteInsideStarPower,
+  mirrorSelectedNotes,
   moveSelectedNotesSafely,
   pasteNotesAtTick,
   quantizeSelectedNotes,
+  shiftSelectedLanes,
 } from '../../../core/chartHelpers';
 import {
   getCrossedBeatsInInterval,
@@ -176,6 +179,40 @@ export const ChartCanvas: React.FC = () => {
     }
     return ids;
   }, [visibleNotes]);
+
+  const trackStats = React.useMemo(
+    () => calculateTrackStats(visibleNotes, bpms, ticksPerBeat),
+    [visibleNotes, bpms, ticksPerBeat]
+  );
+
+  const vocalPhraseGroups = React.useMemo(() => {
+    const vocalNotes = notes
+      .filter((n) => n.instrument === 'vocals' && n.difficulty === activeDifficulty)
+      .sort((a, b) => a.tick - b.tick);
+    const groups: Note[][] = [];
+    let current: Note[] = [];
+    for (let i = 0; i < vocalNotes.length; i++) {
+      const wn = vocalNotes[i];
+      const prev = i > 0 ? vocalNotes[i - 1] : null;
+      const startNew =
+        wn.phraseStart ||
+        current.length === 0 ||
+        (wn.phraseStart === undefined && ((prev && wn.tick - prev.tick > 768) || current.length >= 8));
+      if (startNew && current.length > 0) {
+        groups.push(current);
+        current = [];
+      }
+      current.push(wn);
+      if (wn.phraseEnd) {
+        groups.push(current);
+        current = [];
+      }
+    }
+    if (current.length > 0) {
+      groups.push(current);
+    }
+    return groups;
+  }, [notes, activeDifficulty]);
 
   useEffect(() => {
     setSelectedNoteIds(new Set());
@@ -728,6 +765,33 @@ export const ChartCanvas: React.FC = () => {
         ctx.fill();
         ctx.globalAlpha = 1.0;
 
+        const isProCymbal = activeInstrument === 'drums' && note.type === 'cymbal' && note.lane >= 2 && note.lane <= 4;
+        if (isProCymbal) {
+          // Pro Drums Cymbal: dome + bronze/white bow rim for instant Cymbal vs Tom contrast
+          ctx.fillStyle = noteColor;
+          ctx.beginPath();
+          ctx.ellipse(x, y, 18, 12, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.strokeStyle = '#fde68a';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.ellipse(x, y, 14, 9, 0, Math.PI * 1.05, Math.PI * 1.95);
+          ctx.stroke();
+
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(x, y, 6, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+          return;
+        }
+
         ctx.fillStyle = noteColor;
         ctx.beginPath();
         ctx.arc(x, y, 15, 0, Math.PI * 2);
@@ -772,6 +836,41 @@ export const ChartCanvas: React.FC = () => {
       ctx.lineTo(startX + totalHighwayWidth + 20, playheadY);
       ctx.stroke();
 
+      // 9a. Playback Strikeline Hit-Flash Receptors
+      if (isPlaying) {
+        const hitWindowTicks = Math.max(18, Math.round(ticksPerBeat / 10));
+        const activeHits = visibleNotes.filter(
+          (n) =>
+            n.type !== 'star_power' &&
+            n.type !== 'solo' &&
+            (Math.abs(n.tick - renderTick) <= hitWindowTicks ||
+              (n.duration > 0 && renderTick >= n.tick && renderTick <= n.tick + n.duration))
+        );
+        for (const hitNote of activeHits) {
+          if (hitNote.lane === 7 || hitNote.type === 'kick_pedal' || (activeInstrument === 'drums' && hitNote.lane === 0)) {
+            const flashColor = hitNote.lane === 7 ? 'rgba(168, 85, 247, 0.48)' : 'rgba(217, 70, 239, 0.48)';
+            ctx.fillStyle = flashColor;
+            ctx.fillRect(startX + 4, playheadY - 7, totalHighwayWidth - 8, 14);
+          } else if (hitNote.lane >= 0 && hitNote.lane <= 4) {
+            const rx = getCanvasX(hitNote.lane, width) + LANE_WIDTH / 2;
+            const flashColor = LANE_COLORS[hitNote.lane] || '#ffffff';
+            ctx.save();
+            ctx.fillStyle = flashColor;
+            ctx.globalAlpha = 0.42;
+            ctx.beginPath();
+            ctx.arc(rx, playheadY, 22, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#ffffff';
+            ctx.globalAlpha = 0.9;
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.arc(rx, playheadY, 15, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+
       // Playhead handle arrows
       ctx.fillStyle = '#f43f5e';
       ctx.beginPath();
@@ -803,6 +902,63 @@ export const ChartCanvas: React.FC = () => {
       ctx.font = '11px JetBrains Mono';
       ctx.textAlign = 'right';
       ctx.fillText(`TIME: ${timeInSecs.toFixed(2)}s | TICK: ${Math.floor(renderTick)}`, width - 100, height - 20);
+
+      // 9c. Live Karaoke Lyrics Overlay (visible in vocals track or when playing vocal phrases)
+      if (vocalPhraseGroups.length > 0 && (activeInstrument === 'vocals' || isPlaying)) {
+        const activeIdx = vocalPhraseGroups.findIndex((grp) => {
+          const gStart = grp[0].tick - ticksPerBeat;
+          const lastW = grp[grp.length - 1];
+          const gEnd = lastW.tick + Math.max(96, lastW.duration) + ticksPerBeat;
+          return renderTick >= gStart && renderTick <= gEnd;
+        });
+        const displayIdx =
+          activeIdx !== -1
+            ? activeIdx
+            : vocalPhraseGroups.findIndex((grp) => grp[0].tick > renderTick && grp[0].tick - renderTick <= ticksPerBeat * 8);
+
+        if (displayIdx !== -1) {
+          const phrase = vocalPhraseGroups[displayIdx];
+          const nextPhrase = vocalPhraseGroups[displayIdx + 1];
+          const lineText = phrase.map((w) => w.lyric || 'la').join(' ');
+          ctx.save();
+          ctx.font = 'bold 14px Inter';
+          const textW = Math.min(totalHighwayWidth + 140, Math.max(240, ctx.measureText(lineText).width + 48));
+          const boxH = nextPhrase ? 48 : 32;
+          const boxX = (width - textW) / 2;
+          const boxY = Math.max(46, playheadY - 62);
+
+          ctx.fillStyle = 'rgba(9, 9, 11, 0.84)';
+          ctx.strokeStyle = 'rgba(6, 182, 212, 0.45)';
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.roundRect(boxX, boxY, textW, boxH, 10);
+          ctx.fill();
+          ctx.stroke();
+
+          // Render phrase words with word-by-word highlight synced to renderTick
+          const wordWidths = phrase.map((w) => ctx.measureText(`${w.lyric || 'la'} `).width);
+          const totalLineW = wordWidths.reduce((acc, w) => acc + w, 0);
+          let cursorX = width / 2 - totalLineW / 2;
+          ctx.textAlign = 'left';
+          phrase.forEach((w, wIdx) => {
+            const wordText = `${w.lyric || 'la'} `;
+            const wordEnd = w.tick + Math.max(48, w.duration);
+            const isSung = renderTick >= w.tick && renderTick <= wordEnd;
+            const isPast = renderTick > wordEnd;
+            ctx.fillStyle = isSung ? '#fde047' : isPast ? '#22d3ee' : '#e4e4e7';
+            ctx.fillText(wordText, cursorX, boxY + 20);
+            cursorX += wordWidths[wIdx];
+          });
+
+          if (nextPhrase) {
+            ctx.font = '11px Inter';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = 'rgba(161, 161, 170, 0.72)';
+            ctx.fillText(nextPhrase.map((w) => w.lyric || 'la').join(' '), width / 2, boxY + 39);
+          }
+          ctx.restore();
+        }
+      }
 
       // 10. Draw VS Code style high-tech minimap (static notes cached offscreen)
       const duration = audioEngine.getDuration() || 180;
@@ -934,7 +1090,7 @@ export const ChartCanvas: React.FC = () => {
     return () => {
       cancelAnimationFrame(animationId);
     };
-  }, [visibleNotes, starPowerNoteIds, bpms, timeSignatures, ticksPerBeat, waveformEnvelope, isPlaying, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isHoveringOffsetHandle, isDraggingOffset]);
+  }, [visibleNotes, starPowerNoteIds, vocalPhraseGroups, bpms, timeSignatures, ticksPerBeat, waveformEnvelope, isPlaying, zoomX, zoomY, quantization, hoveredLane, hoveredTick, selectedTool, activeInstrument, activeDifficulty, aiSuggestions, hoveredNoteId, selectedNoteIds, selectionBox, isHoveringOffsetHandle, isDraggingOffset]);
 
   const handleCopySelection = React.useCallback(() => {
     const copied = copyNotesSelection(notes, selectedNoteIds);
@@ -968,6 +1124,23 @@ export const ChartCanvas: React.FC = () => {
     const quantized = quantizeSelectedNotes(useChartStore.getState().notes, selectedNoteIds, stepTicks);
     useChartStore.setState({ notes: quantized, hasUnsavedChanges: true });
   }, [selectedNoteIds, ticksPerBeat, quantization, pushHistory]);
+
+  const handleMirrorSelection = React.useCallback(() => {
+    if (selectedNoteIds.size === 0) return;
+    pushHistory();
+    const mirrored = mirrorSelectedNotes(useChartStore.getState().notes, selectedNoteIds);
+    useChartStore.setState({ notes: mirrored, hasUnsavedChanges: true });
+  }, [selectedNoteIds, pushHistory]);
+
+  const handleShiftSelectionLanes = React.useCallback(
+    (delta: number) => {
+      if (selectedNoteIds.size === 0) return;
+      pushHistory();
+      const shifted = shiftSelectedLanes(useChartStore.getState().notes, selectedNoteIds, delta);
+      useChartStore.setState({ notes: shifted, hasUnsavedChanges: true });
+    },
+    [selectedNoteIds, pushHistory]
+  );
 
   // Selection & Editor Key Shortcut Handlers
   useEffect(() => {
@@ -1720,6 +1893,16 @@ export const ChartCanvas: React.FC = () => {
         }}
       />
 
+      {trackStats.totalNotes > 0 && (
+        <div className="absolute top-3 left-3 z-20 pointer-events-none flex items-center gap-2 bg-zinc-900/85 border border-zinc-800 rounded-full px-2.5 py-1 text-[10px] font-mono text-zinc-300 backdrop-blur-sm">
+          <span className="text-zinc-400">Notas: <strong className="text-white">{trackStats.totalNotes}</strong></span>
+          <span className="text-zinc-600">·</span>
+          <span className="text-zinc-400">NPS: <strong className="text-emerald-400">{trackStats.avgNps}</strong></span>
+          <span className="text-zinc-600">·</span>
+          <span className="text-zinc-400">Pico: <strong className="text-amber-400">{trackStats.peakNps}/s</strong></span>
+        </div>
+      )}
+
       {(selectedNoteIds.size > 0 || clipboardNotes.length > 0) && (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 bg-zinc-900/95 border border-zinc-700 rounded-full px-3 py-1.5 shadow-xl text-[11px] text-zinc-200 backdrop-blur-sm">
           {selectedNoteIds.size > 0 && (
@@ -1742,6 +1925,30 @@ export const ChartCanvas: React.FC = () => {
                 title="Cuantizar selección al grid actual (K)"
               >
                 Cuantizar
+              </button>
+              <button
+                type="button"
+                onClick={() => handleShiftSelectionLanes(-1)}
+                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-semibold transition-colors cursor-pointer"
+                title="Mover carriles a la izquierda"
+              >
+                ◀
+              </button>
+              <button
+                type="button"
+                onClick={() => handleShiftSelectionLanes(1)}
+                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-semibold transition-colors cursor-pointer"
+                title="Mover carriles a la derecha"
+              >
+                ▶
+              </button>
+              <button
+                type="button"
+                onClick={handleMirrorSelection}
+                className="px-2 py-0.5 rounded bg-cyan-950/60 hover:bg-cyan-700 text-cyan-300 hover:text-white border border-cyan-700/40 font-semibold transition-colors cursor-pointer"
+                title="Invertir/Espejo horizontal de carriles seleccionados"
+              >
+                Espejo
               </button>
               <button
                 type="button"

@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  calculateTrackStats,
   copyNotesSelection,
   findNoteAtCanvasPoint,
   isNoteInsideStarPower,
+  mirrorSelectedNotes,
   moveSelectedNotesSafely,
   pasteNotesAtTick,
   quantizeSelectedNotes,
+  shiftSelectedLanes,
 } from '../chartHelpers';
 import type { Note } from '../../store/useChartStore';
 
@@ -157,6 +160,30 @@ describe('chartHelpers', () => {
       const result = quantizeSelectedNotes([off1, off2, untouched], new Set(['q1', 'q2']), 48);
       expect(result.filter((n) => n.tick === 192 && n.lane === 1)).toHaveLength(1);
       expect(result.find((n) => n.id === 'u1')?.tick).toBe(505);
+    });
+
+    it('mirrors and shifts selected lanes cleanly and computes peak NPS stats', () => {
+      const n1 = makeNote({ id: 'm1', tick: 0, lane: 0 });
+      const n2 = makeNote({ id: 'm2', tick: 192, lane: 1 });
+      const n3 = makeNote({ id: 'm3', tick: 384, lane: 4 });
+      const openNote = makeNote({ id: 'm4', tick: 576, lane: 7, type: 'open' });
+
+      const mirrored = mirrorSelectedNotes([n1, n2, n3, openNote], new Set(['m1', 'm2', 'm4']));
+      expect(mirrored.find((n) => n.id === 'm1')?.lane).toBe(4);
+      expect(mirrored.find((n) => n.id === 'm2')?.lane).toBe(3);
+      expect(mirrored.find((n) => n.id === 'm3')?.lane).toBe(4);
+      expect(mirrored.find((n) => n.id === 'm4')?.lane).toBe(7);
+
+      const shifted = shiftSelectedLanes([n1, n2, n3], new Set(['m1', 'm2', 'm3']), 1);
+      expect(shifted.find((n) => n.id === 'm1')?.lane).toBe(1);
+      expect(shifted.find((n) => n.id === 'm2')?.lane).toBe(2);
+      expect(shifted.find((n) => n.id === 'm3')?.lane).toBe(4);
+
+      const stats = calculateTrackStats([n1, n2, n3, openNote], [{ tick: 0, bpm: 120 }], 192);
+      // 120 BPM -> ticks 0, 192, 384, 576 span 0.0s..1.5s -> 3 hits fall within 1.0s window (0, 0.5, 1.0)
+      expect(stats.totalNotes).toBe(4);
+      expect(stats.peakNps).toBe(3);
+      expect(stats.avgNps).toBeGreaterThan(2);
     });
   });
 });

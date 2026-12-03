@@ -2,7 +2,7 @@ import React from 'react';
 import { useChartStore } from '../../../store/useChartStore';
 import { HoverTip } from './HoverTip';
 import { 
-  Zap, Sparkles, Fingerprint, Drum, Footprints, Mic, Flame, Award, Minus
+  Zap, Sparkles, Fingerprint, Drum, Disc, Footprints, Mic, Flame, Award, Minus
 } from 'lucide-react';
 
 export const NoteTypePalette: React.FC = () => {
@@ -32,11 +32,19 @@ export const NoteTypePalette: React.FC = () => {
     const drumOptions = [
       {
         id: 'strum' as const,
-        label: 'Pads',
-        desc: 'Gemas de Tambor y Platillo (Carriles 1-4)',
+        label: 'Toms',
+        desc: 'Tambores y Caja / Tarola (Carriles 1-4)',
         icon: Drum,
         activeColor: 'bg-blue-600 text-white glow-blue',
         iconColor: 'text-blue-400'
+      },
+      {
+        id: 'cymbal' as const,
+        label: 'Platillo',
+        desc: 'Platillos Pro Drums — Hi-Hat / Ride / Crash (Carriles 2-4)',
+        icon: Disc,
+        activeColor: 'bg-amber-500 text-black glow-yellow',
+        iconColor: 'text-amber-400'
       },
       {
         id: 'kick_pedal' as const,
@@ -73,7 +81,7 @@ export const NoteTypePalette: React.FC = () => {
         {drumOptions.map((opt) => {
           const Icon = opt.icon;
           const isActive = activeNoteType === opt.id || 
-            (opt.id === 'strum' && (activeNoteType !== 'kick_pedal' && activeNoteType !== 'star_power' && activeNoteType !== 'solo'));
+            (opt.id === 'strum' && !['cymbal', 'kick_pedal', 'star_power', 'solo'].includes(activeNoteType));
           
           return (
             <HoverTip key={opt.id} label={`${opt.label} — ${opt.desc}`} placement="right">

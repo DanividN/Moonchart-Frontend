@@ -57,10 +57,11 @@ export function parseChartFile(content: string): ParsedChartData {
   const notes: Note[] = [];
   const lyricWords: string[] = [];
 
-  // Track-level pending flags (N 5 0 = hopo, N 6 0 = tap) keyed by tick
+  // Track-level pending flags (N 5 0 = hopo, N 6 0 = tap, N 66/67/68 0 = Pro Drums cymbals)
   let currentTrackNotes: Note[] = [];
   let hopoTicks = new Set<number>();
   let tapTicks = new Set<number>();
+  let cymbalMarkers = new Map<number, Set<number>>();
   let vocalPhrasePendingStart = false;
   let idCounter = 0;
 
@@ -70,12 +71,17 @@ export function parseChartFile(content: string): ParsedChartData {
     if (currentTrackNotes.length === 0) {
       hopoTicks = new Set();
       tapTicks = new Set();
+      cymbalMarkers = new Map();
       return;
     }
 
     for (const note of currentTrackNotes) {
       if (note.type !== 'star_power' && note.type !== 'solo' && note.type !== 'kick_pedal') {
-        if (tapTicks.has(note.tick)) {
+        if (note.instrument === 'drums') {
+          if (cymbalMarkers.get(note.tick)?.has(note.lane)) {
+            note.type = 'cymbal';
+          }
+        } else if (tapTicks.has(note.tick)) {
           note.type = 'tap';
         } else if (hopoTicks.has(note.tick)) {
           note.type = 'hopo';
@@ -87,6 +93,7 @@ export function parseChartFile(content: string): ParsedChartData {
     currentTrackNotes = [];
     hopoTicks = new Set();
     tapTicks = new Set();
+    cymbalMarkers = new Map();
   };
 
   for (const rawLine of lines) {
@@ -229,6 +236,13 @@ export function parseChartFile(content: string): ParsedChartData {
         const duration = Math.max(0, parseInt(parts[2], 10) || 0);
         if (!Number.isFinite(lane)) continue;
 
+        if (trackMeta.instrument === 'drums' && lane >= 66 && lane <= 68) {
+          const padLane = lane - 64; // 66->2 (Yellow), 67->3 (Blue), 68->4 (Green)
+          const existingSet = cymbalMarkers.get(tick) || new Set<number>();
+          existingSet.add(padLane);
+          cymbalMarkers.set(tick, existingSet);
+          continue;
+        }
         if (trackMeta.instrument !== 'drums' && lane === 5) {
           hopoTicks.add(tick);
           continue;

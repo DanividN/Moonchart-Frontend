@@ -102,6 +102,7 @@ export interface JobStatusResponse {
       duration?: number;
       type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'cymbal' | 'star_power' | 'solo';
       lyric?: string;
+      vocalPitch?: number | null;
       phraseStart?: boolean;
       phraseEnd?: boolean;
     }>;

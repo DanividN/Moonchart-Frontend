@@ -656,7 +656,7 @@ export const ChartCanvas: React.FC = () => {
         // A. SPECIAL: Vocals Lyric Pill
         if (activeInstrument === 'vocals') {
           const vocalX = startX + totalHighwayWidth / 2;
-          const lyricVal = note.lyric || 'la';
+          const lyricVal = note.lyric || (note.vocalPitch != null ? `MIDI ${note.vocalPitch}` : 'la');
           
           ctx.font = 'bold 11px "JetBrains Mono", sans-serif';
           const textWidth = ctx.measureText(lyricVal).width;
@@ -2039,7 +2039,7 @@ export const ChartCanvas: React.FC = () => {
 
     if (clickedNote) {
       setEditingNoteId(clickedNote.id);
-      setEditingText(clickedNote.lyric || 'la');
+      setEditingText(clickedNote.lyric ?? (clickedNote.vocalPitch === undefined ? 'la' : ''));
     }
   };
 

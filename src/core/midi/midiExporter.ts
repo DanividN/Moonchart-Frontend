@@ -1,4 +1,4 @@
-import { writeMidi, MidiData, MidiEvent } from 'midi-file';
+import { parseMidi, writeMidi, MidiData, MidiEvent } from 'midi-file';
 import { Note } from '../../store/useChartStore';
 import { BPMChange, TimeSignatureChange, normalizeTimeSignatures } from '../utils/timeUtils';
 import type { ChartMetadata } from '../chartExporter';
@@ -8,14 +8,19 @@ export const exportToMidiFile = (
   bpmsList: BPMChange[],
   activeMeta: Pick<ChartMetadata, 'name'>,
   resolution: number = 192,
-  timeSignatures?: TimeSignatureChange[]
+  timeSignatures?: TimeSignatureChange[],
+  harmonyMidi?: string
 ): Uint8Array => {
+  const harmonies = harmonyMidi
+    ? parseMidi(Uint8Array.from(atob(harmonyMidi), char => char.charCodeAt(0)))
+    : undefined;
+  const outputResolution = harmonies?.header.ticksPerBeat || resolution;
   // 1. Create base MIDI structure
   const midiData: MidiData = {
     header: {
       format: 1, // Multi-track
       numTracks: 0,
-      ticksPerBeat: resolution
+      ticksPerBeat: outputResolution
     },
     tracks: []
   };
@@ -27,8 +32,9 @@ export const exportToMidiFile = (
     
     let lastTick = 0;
     return events.map(e => {
-      const delta = Math.max(0, e.tick - lastTick);
-      lastTick = e.tick;
+      const tick = Math.round(e.tick * outputResolution / resolution);
+      const delta = Math.max(0, tick - lastTick);
+      lastTick = tick;
       return {
         ...e.event,
         deltaTime: delta
@@ -90,22 +96,28 @@ export const exportToMidiFile = (
     const trackEvents: { tick: number; event: Omit<MidiEvent, 'deltaTime'> }[] = [];
     trackEvents.push({ tick: 0, event: { type: 'trackName', text: trackName } });
 
+    let phraseStart: number | undefined;
+    if (instKey === 'vocals') instNotes.sort((a, b) => a.tick - b.tick);
     instNotes.forEach(note => {
       if (instKey === 'vocals') {
-        // Vocals logic: lyrics are text events, pitch is usually MIDI 84 (C5) for unpitched or specific for pitched
-        if (note.lyric || note.phraseStart || note.phraseEnd) {
-          if (note.phraseStart) {
-            trackEvents.push({ tick: note.tick, event: { type: 'text', text: '[phrase_start]' } });
-          }
-          if (note.lyric) {
-            trackEvents.push({ tick: note.tick, event: { type: 'text', text: note.lyric } });
-            // Add a default unpitched vocal note (C5)
-            trackEvents.push({ tick: note.tick, event: { type: 'noteOn', channel: 0, noteNumber: 84, velocity: 100 } });
-            trackEvents.push({ tick: note.tick + (note.duration || 48), event: { type: 'noteOff', channel: 0, noteNumber: 84, velocity: 0 } });
-          }
-          if (note.phraseEnd) {
-            const endTick = note.tick + (note.duration || 96);
-            trackEvents.push({ tick: endTick, event: { type: 'text', text: '[phrase_end]' } });
+        if (note.phraseStart) {
+          if (phraseStart !== undefined) trackEvents.push({ tick: phraseStart, event: { type: 'text', text: '[phrase_start]' } });
+          phraseStart = note.tick;
+        }
+        if (note.lyric) trackEvents.push({ tick: note.tick, event: { type: 'lyrics', text: note.lyric } });
+        const pitch = note.vocalPitch === undefined && note.lyric ? 84 : note.vocalPitch;
+        if (typeof pitch === 'number') {
+          trackEvents.push({ tick: note.tick, event: { type: 'noteOn', channel: 0, noteNumber: pitch, velocity: 100 } });
+          trackEvents.push({ tick: note.tick + (note.duration || 48), event: { type: 'noteOff', channel: 0, noteNumber: pitch, velocity: 0 } });
+        }
+        if (note.phraseEnd) {
+          const end = note.tick + (note.duration || 48);
+          if (phraseStart === undefined) {
+            trackEvents.push({ tick: end, event: { type: 'text', text: '[phrase_end]' } });
+          } else {
+            trackEvents.push({ tick: phraseStart, event: { type: 'noteOn', channel: 0, noteNumber: 105, velocity: 100 } });
+            trackEvents.push({ tick: end, event: { type: 'noteOff', channel: 0, noteNumber: 105, velocity: 0 } });
+            phraseStart = undefined;
           }
         }
       } else {
@@ -149,6 +161,7 @@ export const exportToMidiFile = (
       }
     });
 
+    if (phraseStart !== undefined) trackEvents.push({ tick: phraseStart, event: { type: 'text', text: '[phrase_start]' } });
     trackEvents.push({
       tick: trackEvents.length > 0 ? Math.max(...trackEvents.map(e => e.tick)) + 192 : 0,
       event: { type: 'endOfTrack' }
@@ -157,6 +170,7 @@ export const exportToMidiFile = (
     midiData.tracks.push(createDeltaEvents(trackEvents));
   }
   
+  if (harmonies) midiData.tracks.push(...harmonies.tracks);
   midiData.header.numTracks = midiData.tracks.length;
 
   return writeMidi(midiData);

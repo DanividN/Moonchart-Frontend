@@ -299,7 +299,7 @@ const App: React.FC = () => {
     e.target.value = '';
     if (!file) return;
 
-    if (notes.length > 0) {
+    if (notes.length > 0 || useChartStore.getState().harmonyMidi) {
       const confirmation = await Swal.fire({
         title: '¿Importar Chart?',
         text: 'Esto reemplazará todas las notas y metadatos actuales del proyecto. ¿Estás seguro?',
@@ -403,7 +403,8 @@ const App: React.FC = () => {
 
         Swal.fire({
           title: 'Paquete CON Importado',
-          text: `Se cargó ${parsed.metadata.name || file.name} (${parsed.notes.length} notas a ${parsed.bpm} BPM) con pistas: ${conResult.stems.join(', ')}.`,
+          text: `Se cargó ${parsed.metadata.name || file.name} (${parsed.notes.length} notas a ${parsed.bpm} BPM) con pistas: ${conResult.stems.join(', ')}.` +
+            (parsed.harmonyNames?.length ? ` Se conservaron ${parsed.harmonyNames.join(', ')}.` : ''),
           icon: 'success',
           background: '#09090b',
           color: '#f4f4f5',
@@ -418,7 +419,7 @@ const App: React.FC = () => {
         const parsed = parseMidiFile(bytes, {
           name: file.name.replace(/\.(mid|midi)$/i, ''),
         });
-        if (parsed.notes.length === 0) {
+        if (parsed.notes.length === 0 && !parsed.harmonyMidi) {
           Swal.fire({
             title: 'MIDI Vacío',
             text: 'No se encontraron notas o pistas estándar (PART GUITAR, BASS, DRUMS, VOCALS) en el archivo .mid.',
@@ -433,7 +434,8 @@ const App: React.FC = () => {
         importChartData(parsed);
         Swal.fire({
           title: 'MIDI Importado',
-          text: `Se cargaron ${parsed.notes.length} notas/eventos a ${parsed.bpm} BPM (Resolución ${parsed.ticksPerBeat}).`,
+          text: `Se cargaron ${parsed.notes.length} notas/eventos a ${parsed.bpm} BPM (Resolución ${parsed.ticksPerBeat}).` +
+            (parsed.harmonyNames?.length ? ` Se conservaron ${parsed.harmonyNames.join(', ')}.` : ''),
           icon: 'success',
           background: '#09090b',
           color: '#f4f4f5',
@@ -501,7 +503,7 @@ const App: React.FC = () => {
         );
         zip.file("notes.chart", chartContent);
       } else {
-        const midiContent = exportToMidiFile(notes, activeBpms, activeMeta, ticksPerBeat, activeTS);
+        const midiContent = exportToMidiFile(notes, activeBpms, activeMeta, ticksPerBeat, activeTS, exportingProject.harmonyMidi);
         zip.file("notes.mid", midiContent);
       }
 

@@ -106,7 +106,7 @@ export function exportToChartFile(
     }
   }
 
-  vocalNotes = [...vocalNotes].sort((a, b) => a.tick - b.tick);
+  vocalNotes = vocalNotes.filter(n => n.lyric || n.vocalPitch === undefined).sort((a, b) => a.tick - b.tick);
 
   const eventLines: Array<{ tick: number; line: string }> = [];
 

@@ -1,10 +1,59 @@
 import { describe, expect, it } from 'vitest';
-import { writeMidi } from 'midi-file';
+import { useChartStore } from '../../store/useChartStore';
+import { parseMidi, writeMidi } from 'midi-file';
 import { exportToMidiFile } from '../midi/midiExporter';
 import { parseMidiFile } from '../midi/midiImporter';
 import type { Note } from '../../store/useChartStore';
 
 describe('midiImporter', () => {
+  it('keeps detected lead pitches when accepting individual and bulk suggestions', () => {
+    const store = useChartStore.getState;
+    store().newProject();
+    store().setActiveInstrument('vocals');
+    store().setLyricsText('letra de guía');
+    const first = { id: 'a', tick: 48, lane: 0, duration: 61, confidence: .95, reason: 'Melodía', vocalPitch: 57 };
+    store().setSuggestions([first, { ...first, id: 'b', tick: 120, vocalPitch: 64, lyric: '+' }]);
+    store().acceptAISuggestion('a');
+    store().acceptAllSuggestions();
+    const parsed = parseMidiFile(exportToMidiFile(store().notes, store().bpms, { name: 'Melodía' }));
+    expect(parsed.notes.map(n => [n.tick, n.duration, n.vocalPitch, n.lyric]))
+      .toEqual([[48, 61, 57, undefined], [120, 61, 64, '+']]);
+    store().newProject();
+  });
+
+  it('preserves each original harmony event after saving, reloading and editing the lead', () => {
+    const voices = ['PART VOCALS', 'HARM1', 'HARM2', 'HARM3'];
+    const input = writeMidi({ header: { format: 1, numTracks: 4, ticksPerBeat: 480 },
+      tracks: voices.map((name, i) => [
+        { deltaTime: 0, type: 'trackName', text: name },
+        { deltaTime: 217, type: 'noteOn', channel: 0, noteNumber: 105, velocity: 90 },
+        { deltaTime: 4, type: 'lyrics', text: 'can-' },
+        { deltaTime: 0, type: 'noteOn', channel: i, noteNumber: 60 + i, velocity: 78 },
+        { deltaTime: 138, type: 'noteOff', channel: i, noteNumber: 60 + i, velocity: 12 },
+        { deltaTime: 1, type: 'lyrics', text: '+' },
+        { deltaTime: 0, type: 'noteOn', channel: i, noteNumber: 64 + i, velocity: 82 },
+        { deltaTime: 97, type: 'noteOff', channel: i, noteNumber: 64 + i, velocity: 12 },
+        { deltaTime: 23, type: 'noteOff', channel: 0, noteNumber: 105, velocity: 0 },
+        { deltaTime: 2, type: 'endOfTrack' },
+      ]) });
+    const parsed = parseMidiFile(input);
+    expect(parsed.notes.map(n => n.vocalPitch)).toEqual([60, 64]);
+    const store = useChartStore.getState;
+    store().importChartData(parsed);
+    const saved = store().exportProject();
+    store().newProject();
+    expect(store().harmonyMidi).toBeUndefined();
+    expect(store().loadProject(saved)).toBe(true);
+    store().updateNoteLyric(store().notes[0].id, 'otra');
+    const output = parseMidi(exportToMidiFile(store().notes, store().bpms, { name: 'Tema' },
+      store().ticksPerBeat, store().timeSignatures, store().harmonyMidi));
+    expect(output.header.ticksPerBeat).toBe(480);
+    expect(output.tracks.slice(-3)).toEqual(parseMidi(input).tracks.slice(-3));
+    expect(output.tracks[1]).toContainEqual(expect.objectContaining({ type: 'lyrics', text: 'otra' }));
+    store().importChartData({ ...parsed, harmonyMidi: undefined });
+    expect(store().harmonyMidi).toBeUndefined();
+  });
+
   it('round-trips guitar, drums, vocals, BPMs, and time signatures from exportToMidiFile', () => {
     const notes: Note[] = [
       { id: 'g1', tick: 192, lane: 0, duration: 0, difficulty: 'expert', instrument: 'guitar', type: 'strum' },

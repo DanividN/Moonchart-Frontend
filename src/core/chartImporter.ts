@@ -8,6 +8,8 @@ import {
 } from './utils/timeUtils';
 
 export interface ParsedChartData {
+  harmonyMidi?: string;
+  harmonyNames?: string[];
   notes: Note[];
   bpm: number;
   bpms?: BPMChange[];

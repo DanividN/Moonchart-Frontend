@@ -22,6 +22,7 @@ export interface Note {
   difficulty: 'easy' | 'medium' | 'hard' | 'expert';
   instrument: 'guitar' | 'bass' | 'drums' | 'vocals';
   type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'cymbal' | 'star_power' | 'solo';
+  vocalPitch?: number | null;
   lyric?: string;
   phraseStart?: boolean;
   phraseEnd?: boolean;
@@ -35,6 +36,7 @@ export interface AISuggestion {
   reason: string;
   duration?: number;
   type?: 'strum' | 'hopo' | 'tap' | 'open' | 'kick_pedal' | 'cymbal' | 'star_power' | 'solo';
+  vocalPitch?: number | null;
   lyric?: string;
   phraseStart?: boolean;
   phraseEnd?: boolean;
@@ -48,6 +50,7 @@ export interface ValidationWarning {
 }
 
 interface ChartState {
+  harmonyMidi?: string;
   // --- Core Song / Chart Data ---
   notes: Note[];
   bpm: number;
@@ -227,6 +230,7 @@ const UNTITLED = 'Sin título';
 
 export const useChartStore = create<ChartState>((set, get, api) => ({
   notes: [],
+  harmonyMidi: undefined,
   bpm: 120,
   bpms: [{ tick: 0, bpm: 120 }],
   timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
@@ -617,6 +621,7 @@ export const useChartStore = create<ChartState>((set, get, api) => ({
         ...RESET_SESSION_MEDIA_STATE,
         sessionEpoch: state.sessionEpoch + 1,
         notes: data.notes,
+        harmonyMidi: 'harmonyMidi' in data ? data.harmonyMidi : undefined,
         bpm: clampedBpms[0].bpm,
         bpms: clampedBpms,
         timeSignatures: incomingTimeSignatures,
@@ -684,6 +689,8 @@ export const useChartStore = create<ChartState>((set, get, api) => ({
       const words = get().lyricsText.trim().split(/\s+/).filter(Boolean);
       if (suggestion.lyric && suggestion.lyric.trim()) {
         lyricText = suggestion.lyric.trim();
+      } else if (suggestion.vocalPitch !== undefined) {
+        lyricText = undefined;
       } else if (words.length > 0) {
         const existingVocNotes = get().notes.filter(n => n.instrument === 'vocals' && n.difficulty === get().activeDifficulty);
         lyricText = words[existingVocNotes.length % words.length];
@@ -699,6 +706,7 @@ export const useChartStore = create<ChartState>((set, get, api) => ({
       duration: suggestion.duration || 0,
       type: suggestion.type || (get().activeInstrument === 'drums' && suggestion.lane === 0 ? 'kick_pedal' : get().activeNoteType),
       lyric: lyricText,
+      vocalPitch: suggestion.vocalPitch,
       phraseStart: suggestion.phraseStart,
       phraseEnd: suggestion.phraseEnd,
     });
@@ -727,6 +735,8 @@ export const useChartStore = create<ChartState>((set, get, api) => ({
       if (activeInstrument === 'vocals') {
         if (sug.lyric && sug.lyric.trim()) {
           lyricText = sug.lyric.trim();
+        } else if (sug.vocalPitch !== undefined) {
+          lyricText = undefined;
         } else if (words.length > 0) {
           lyricText = words[idx % words.length];
         } else {
@@ -743,6 +753,7 @@ export const useChartStore = create<ChartState>((set, get, api) => ({
         instrument: activeInstrument,
         type,
         lyric: lyricText,
+        vocalPitch: sug.vocalPitch,
         phraseStart: sug.phraseStart,
         phraseEnd: sug.phraseEnd,
       };
@@ -789,7 +800,7 @@ export const useChartStore = create<ChartState>((set, get, api) => ({
       set({ authUser: user, authNotice: '', isAuthModalOpen: old.isAuthModalOpen });
       return;
     }
-    if (!initial && (old.hasUnsavedChanges || old.activeCloudProjectId || old.notes.length)) old.persistDraft();
+    if (!initial && (old.hasUnsavedChanges || old.activeCloudProjectId || old.notes.length || old.harmonyMidi)) old.persistDraft();
     if (copyGuest && !old.draftOwner && user) {
       set({ authUser: user, draftOwner: owner, lastDraft: null, authNotice: '', activeCloudProjectId: null, activeCloudProjectTitle: null,
         sessionEpoch: old.sessionEpoch + 1, hasUnsavedChanges: true });
@@ -840,6 +851,7 @@ export const useChartStore = create<ChartState>((set, get, api) => ({
     const projectData = {
       version: '1.3',
       notes: state.notes,
+      harmonyMidi: state.harmonyMidi,
       bpms: state.bpms,
       timeSignatures: state.timeSignatures,
       sections: state.sections,
@@ -881,6 +893,7 @@ export const useChartStore = create<ChartState>((set, get, api) => ({
         ...RESET_SESSION_MEDIA_STATE,
         sessionEpoch: state.sessionEpoch + 1,
         notes: parsed.notes,
+        harmonyMidi: typeof parsed.harmonyMidi === 'string' ? parsed.harmonyMidi : undefined,
         bpm: loadedBpms[0].bpm,
         bpms: loadedBpms,
         timeSignatures: loadedTimeSignatures,

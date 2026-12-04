@@ -68,7 +68,12 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({ isOpen, onClose, o
   const [diffBand, setDiffBand] = useState(metadata.diff_band);
   const [offset, setOffset] = useState(metadata.offset || 0);
   
+  const hasVocalMidi = useChartStore(s => !!s.harmonyMidi || s.notes.some(n => n.vocalPitch != null));
   const [exportFormat, setExportFormat] = useState<'chart' | 'mid'>('chart');
+
+  useEffect(() => {
+    if (isOpen && hasVocalMidi) setExportFormat('mid');
+  }, [isOpen, hasVocalMidi]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -370,6 +375,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({ isOpen, onClose, o
             
             <div className="bg-zinc-900/30 p-4 rounded-xl border border-dark-border/50 flex flex-col gap-3">
               <span className="text-[10px] font-bold text-dark-muted uppercase">Selecciona el formato objetivo</span>
+              {hasVocalMidi && <p className="text-xs text-amber-200">Elige MIDI para conservar las alturas vocales y las pistas de armonía del proyecto.</p>}
               <div className="flex gap-4">
                 <label className="flex items-center gap-2 cursor-pointer group">
                   <div className={`w-4 h-4 rounded-full border flex items-center justify-center transition-colors ${exportFormat === 'chart' ? 'border-purple-500 bg-purple-500/20' : 'border-zinc-700 bg-zinc-900 group-hover:border-zinc-500'}`}>

@@ -90,7 +90,7 @@ export const CloudProjectsModal: React.FC<CloudProjectsModalProps> = ({ isOpen, 
       }
       const user = await APIClient.login(trimmedEmail, password);
       const old = useChartStore.getState();
-      const hasGuestWork = old.hasUnsavedChanges || old.notes.length > 0 || !!old.audioFile;
+      const hasGuestWork = old.hasUnsavedChanges || old.notes.length > 0 || !!old.harmonyMidi || !!old.audioFile;
       const copyGuest = !old.draftOwner && hasGuestWork && !loadDraftFromStorage(user.id)
         && window.confirm('¿Quieres copiar el proyecto de invitado a tu cuenta? Cancelar abre tu espacio personal.');
       restoreWorkspace(user, false, copyGuest);

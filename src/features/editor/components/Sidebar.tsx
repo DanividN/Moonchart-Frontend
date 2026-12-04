@@ -903,7 +903,7 @@ export const Sidebar: React.FC = () => {
             {lyricsMode === 'simple' ? (
               <div className="flex flex-col flex-grow gap-2">
                 <p className="text-[10px] text-dark-muted shrink-0">
-                  Carga un .txt plano o pega la letra. Cada palabra se sincronizará secuencialmente a medida que aceptes las sugerencias de voz.
+                  Sube un .txt o pega la letra en el orden en que se canta, incluidas las repeticiones. Pulsa «Alinear letra con la voz» para obtener los tiempos de cada palabra.
                 </p>
                 <textarea
                   value={lyricsText}
@@ -948,7 +948,7 @@ export const Sidebar: React.FC = () => {
               type="button"
               onClick={handleTriggerAI}
               disabled={processingStatus === 'processing' || !audioFile}
-              title="Aísla la voz con Demucs, alinea cada palabra con Faster-Whisper y mide la duración real de las sílabas/palabras sostenidas."
+              title="Usa la pista vocal para situar cada palabra en el karaoke."
               className={`w-full shrink-0 py-1.5 px-2 font-bold text-[10px] rounded border transition-all flex items-center justify-center gap-1.5 ${
                 processingStatus === 'processing' || !audioFile
                   ? 'bg-zinc-800 text-zinc-500 border-zinc-700/50 cursor-not-allowed'
@@ -959,7 +959,7 @@ export const Sidebar: React.FC = () => {
               {processingStatus === 'processing'
                 ? 'Alineando voces con IA...'
                 : lyricsText.trim()
-                  ? 'Alinear Karaoke con IA (Letra Guía + Voz)'
+                  ? 'Alinear letra con la voz'
                   : 'Transcribir Voces con IA (Demucs + Whisper)'}
             </button>
 
@@ -986,11 +986,12 @@ export const Sidebar: React.FC = () => {
                           title={`Ir al tick ${vNote.tick} (${secLabel}s)`}
                           className="font-mono text-[9px] text-cyan-400 hover:text-cyan-200 shrink-0 px-1 py-0.5 rounded bg-cyan-950/40 cursor-pointer"
                         >
-                          {secLabel}s
+                          {secLabel}s{vNote.vocalPitch != null && ` · MIDI ${vNote.vocalPitch}`}
                         </button>
                         <input
                           type="text"
-                          defaultValue={vNote.lyric || 'la'}
+                          placeholder="Letra"
+                          defaultValue={vNote.lyric ?? ''}
                           key={`${vNote.id}-${vNote.lyric || ''}`}
                           onBlur={(e) => {
                             const nextVal = e.target.value.trim();

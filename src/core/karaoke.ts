@@ -31,7 +31,7 @@ export function buildKaraokePhrases(notes: readonly Note[]): KaraokePhrase[] {
   }
 
   for (const note of notes) {
-    const raw = (note.lyric || 'la').trim();
+    const raw = (note.lyric ?? (note.vocalPitch === undefined ? 'la' : '')).trim();
     const lyric = raw.replace(/[+#^*%$/]/g, '').replace(/[_§]/g, ' ');
     const endTick = note.tick + Math.max(48, note.duration);
     if (note.phraseStart) {

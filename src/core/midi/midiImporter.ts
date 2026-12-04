@@ -1,4 +1,4 @@
-import { parseMidi, MidiEvent } from 'midi-file';
+import { parseMidi, writeMidi, MidiEvent } from 'midi-file';
 import type { Note } from '../../store/useChartStore';
 import type { ChartMetadata, ChartSection } from '../chartExporter';
 import type { ParsedChartData } from '../chartImporter';
@@ -62,6 +62,18 @@ export function parseMidiFile(
   const sections: ChartSection[] = [];
   const notes: Note[] = [];
   const vocalLyricsForText: string[] = [];
+
+  const harmonyTracks = midi.tracks.filter(track => track.some(event =>
+    event.type === 'trackName' && /^(?:PART )?HARM[123]$/i.test(event.text?.trim() ?? '')
+  ));
+  let harmonyMidi: string | undefined;
+  if (harmonyTracks.length) {
+    const packed = writeMidi({ header: { ...midi.header, numTracks: harmonyTracks.length }, tracks: harmonyTracks });
+    // Carry the original time division and every harmony event through JSON project saves.
+    let binary = '';
+    for (const byte of packed) binary += String.fromCharCode(byte);
+    harmonyMidi = btoa(binary);
+  }
 
   let trackIndexName: string | undefined;
   let noteSeq = 0;
@@ -153,11 +165,11 @@ export function parseMidiFile(
       );
 
       // Collect pitched vocal note intervals (MIDI 36..84)
-      const vocalPitchSpans: Array<{ tick: number; duration: number }> = [];
+      const vocalPitchSpans: Array<{ tick: number; duration: number; pitch: number }> = [];
       for (const [pitch, spans] of finishedSpans.entries()) {
         if (pitch >= 36 && pitch <= 84) {
           for (const [start, end] of spans) {
-            vocalPitchSpans.push({ tick: start, duration: Math.max(24, end - start) });
+            vocalPitchSpans.push({ tick: start, duration: Math.max(1, end - start), pitch });
           }
         }
       }
@@ -197,7 +209,8 @@ export function parseMidiFile(
 
         builtVocals.push({
           id: nextId('voc'),
-          tick: lyr.tick,
+          tick: bestIdx === -1 ? lyr.tick : vocalPitchSpans[bestIdx].tick,
+          vocalPitch: bestIdx === -1 ? null : vocalPitchSpans[bestIdx].pitch,
           lane: 0,
           duration: matchedDuration,
           difficulty: 'expert',
@@ -209,9 +222,16 @@ export function parseMidiFile(
         vocalLyricsForText.push(cleanWord.replace(/^[+#^]+|[+#^=]+$/g, ''));
       });
 
+      vocalPitchSpans.forEach((span, idx) => {
+        if (!usedSpanIdx.has(idx)) builtVocals.push({
+          id: nextId('voc'), tick: span.tick, duration: span.duration, vocalPitch: span.pitch,
+          lane: 0, instrument: 'vocals', difficulty: 'expert',
+        });
+      });
+      builtVocals.sort((a, b) => a.tick - b.tick);
       // Apply Rock Band MIDI note 105 phrase boundaries cleanly
       for (const [pStart, pEnd] of phraseNoteSpans) {
-        const inside = builtVocals.filter((n) => n.tick >= pStart - 12 && n.tick < pEnd + 12);
+        const inside = builtVocals.filter((n) => n.tick >= pStart && n.tick < pEnd);
         if (inside.length > 0) {
           inside[0].phraseStart = true;
           inside[inside.length - 1].phraseEnd = true;
@@ -317,6 +337,8 @@ export function parseMidiFile(
 
   return {
     notes,
+    harmonyMidi,
+    harmonyNames: harmonyTracks.map(track => track.find(event => event.type === 'trackName')?.text ?? ''),
     bpm: normalizedBpms[0]?.bpm || 120,
     bpms: normalizedBpms,
     timeSignatures: normalizedTs,
